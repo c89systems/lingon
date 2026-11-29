@@ -219,7 +219,7 @@ func TestClipboardHeadlessX11Endpoint(t *testing.T) {
 	if mode, err := os.Stat(endpoint.Authority); err != nil || mode.Mode().Perm() != 0600 {
 		t.Fatal("private authority permissions", err)
 	}
-	reader := NewX11(endpoint.Display, endpoint.Authority)
+	reader := &X11{Display: endpoint.Display, Authority: endpoint.Authority}
 	if img, err := reader.Read(ctx); err != nil || len(img.Data) != 0 {
 		t.Fatal("empty clipboard", err)
 	}
@@ -228,7 +228,7 @@ func TestClipboardHeadlessX11Endpoint(t *testing.T) {
 		if err := endpoint.Set(ctx, img); err != nil {
 			t.Fatal(err)
 		}
-		got, err := reader.Read(ctx)
+		got, err := reader.ReadTarget(ctx, mime)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -6,6 +6,21 @@ import systems.pkt.lingon.protocol.ScrollbackRow
 
 class ScrollbackSnapshotTest {
     @Test
+    fun `history retains emoji clusters with plain text live output`() {
+        val live = snapshot(cols = 3, rows = listOf("abc"))
+        val previous = ScrollbackRow.newBuilder()
+            .addAllRunes(listOf(0x1f469, 0, 'X'.code))
+            .addAllGraphemes(listOf("👩‍💻", "", ""))
+            .build()
+
+        val display = buildScrollbackSnapshot(live, listOf(previous), offset = 1)
+
+        assertEquals("👩‍💻", display.graphemes?.get(0))
+        assertEquals(true, display.isWideContinuation(0, 1))
+        assertEquals("abc", rowText(display, 1))
+    }
+
+    @Test
     fun `scrollback snapshot prepends requested history to full live snapshot`() {
         val live = snapshot(
             cols = 3,

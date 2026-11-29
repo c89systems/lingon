@@ -69,8 +69,8 @@ func TestDirectoryPromptCompletionAndCommit(t *testing.T) {
 	call := folderRequest(t, calls)
 	call.reply <- sessionmanage.Result{Path: "/remote", Directories: []string{"/remote/alpha/", "/remote/beta/"}}
 	initialView := folderView(t, views, func(v DirectoryView) bool { return v.Text == "/remote/" && v.Hint == "" })
-	if initialView.Ghost != "" {
-		t.Fatal("prefilled directory implicitly selected a child")
+	if initialView.Ghost != "alpha/" {
+		t.Fatalf("missing first child preview: %+v", initialView)
 	}
 	for _, b := range []byte("\x1b[Z") {
 		p.Feed(b)
@@ -233,4 +233,120 @@ func TestDirectoryPromptReusesOneLevelAndCyclesOnlyMatchingDirs(t *testing.T) {
 	}
 	query.reply <- sessionmanage.Result{Directories: []string{"/root/alpha/deep/"}}
 	folderView(t, views, func(v DirectoryView) bool { return v.Ghost == "eep/" })
+}
+
+func TestDirectoryPromptPreviewsChildrenAndCommitsOneLevel(t *testing.T) {
+	p, calls, views, _ := folderTestPrompt(t)
+	initial := folderRequest(t, calls)
+	initial.reply <- sessionmanage.Result{Path: "/root", Directories: []string{"/root/alpha/", "/root/beta/"}}
+	view := folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/" && v.Hint == "" })
+	if view.Ghost != "alpha/" {
+		t.Fatalf("first child must be previewed: %+v", view)
+	}
+	for _, name := range []string{"alpha", "beta", "alpha"} {
+		p.Feed('\t')
+		folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/"+name+"/" && v.Hint == "" })
+	}
+	select {
+	case call := <-calls:
+		t.Fatalf("cycling descended before acceptance: %+v", call.request)
+	default:
+	}
+	accepted := make(chan bool, 1)
+	go func() { accepted <- p.Feed(0x06) }()
+	children := folderRequest(t, calls)
+	if children.request.Path != "/root/alpha/" || children.request.Kind != "directory" {
+		t.Fatalf("confirmation must request only the selected directory: %+v", children.request)
+	}
+	children.reply <- sessionmanage.Result{Directories: []string{"/root/alpha/deep/", "/root/alpha/other/"}}
+	<-accepted
+	folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/alpha/" && v.Ghost == "deep/" && v.Hint == "" })
+	for _, name := range []string{"deep", "other", "deep"} {
+		p.Feed('\t')
+		folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/alpha/"+name+"/" && v.Hint == "" })
+	}
+	p.Feed(0x17)
+	folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/alpha/" && v.Ghost == "deep/" && v.Hint == "" })
+	p.Feed(0x17)
+	folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/" && v.Ghost == "alpha/" && v.Hint == "" })
+	select {
+	case call := <-calls:
+		t.Fatalf("returning to a cached parent made another query: %+v", call.request)
+	default:
+	}
+}
+
+func TestDirectoryPromptEnterSubmitsOnlyAcceptedText(t *testing.T) {
+	p, calls, views, _ := folderTestPrompt(t)
+	initial := folderRequest(t, calls)
+	initial.reply <- sessionmanage.Result{Path: "/root", Directories: []string{"/root/alpha/"}}
+	folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/" && v.Hint == "" })
+	p.Feed('a')
+	folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/a" && v.Ghost == "lpha/" })
+	done := make(chan bool, 1)
+	go func() { done <- p.Feed('\r') }()
+	commit := folderRequest(t, calls)
+	commit.reply <- sessionmanage.Result{Path: "/root/a"}
+	<-done
+	if commit.request.Path != "/root/a" {
+		t.Fatalf("Enter accepted an unconfirmed ghost: %+v", commit.request)
+	}
+}
+
+func TestDirectoryPromptConfirmGhostAndBackspaceRestoreParent(t *testing.T) {
+	for _, key := range []string{"\x06", "\x1b[C", "\x1b[D", "\x1bOC", "\x1bOD"} {
+		t.Run(key, func(t *testing.T) {
+			p, calls, views, _ := folderTestPrompt(t)
+			initial := folderRequest(t, calls)
+			initial.reply <- sessionmanage.Result{Path: "/root", Directories: []string{"/root/alpha/", "/root/beta/"}}
+			folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/" && v.Ghost == "alpha/" && v.Hint == "" })
+			for _, b := range []byte(key) {
+				p.Feed(b)
+			}
+			children := folderRequest(t, calls)
+			if children.request.Path != "/root/alpha/" {
+				t.Fatalf("ghost not accepted: %+v", children.request)
+			}
+			children.reply <- sessionmanage.Result{Directories: []string{"/root/alpha/deep/"}}
+			folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/alpha/" && v.Ghost == "deep/" && v.Hint == "" })
+			for range "alpha/" {
+				p.Feed(0x7f)
+			}
+			folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/" && v.Ghost == "alpha/" && v.Hint == "" })
+			p.Feed('\t')
+			p.Feed('\t')
+			folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/beta/" && v.Hint == "" })
+			select {
+			case call := <-calls:
+				t.Fatalf("backspacing queried a cached level: %+v", call.request)
+			default:
+			}
+		})
+	}
+}
+
+func TestDirectoryPromptConfirmationOrdersQueuedInput(t *testing.T) {
+	p, calls, views, _ := folderTestPrompt(t)
+	initial := folderRequest(t, calls)
+	initial.reply <- sessionmanage.Result{Path: "/root", Directories: []string{"/root/alpha/"}}
+	folderView(t, views, func(v DirectoryView) bool { return v.Text == "/root/" && v.Ghost == "alpha/" && v.Hint == "" })
+	done := make(chan struct{})
+	go func() {
+		for _, b := range []byte("\t\x06\t\r") {
+			p.Feed(b)
+		}
+		close(done)
+	}()
+	children := folderRequest(t, calls)
+	if children.request.Kind != "directory" || children.request.Path != "/root/alpha/" {
+		t.Fatalf("unexpected child query: %+v", children.request)
+	}
+	children.reply <- sessionmanage.Result{Directories: []string{"/root/alpha/deep/"}}
+	commit := folderRequest(t, calls)
+	if commit.request.Kind != "chdir" || commit.request.Path != "/root/alpha/deep/" {
+		t.Fatalf("queued keys overtook completion: %+v", commit.request)
+	}
+	commit.reply <- sessionmanage.Result{Path: "/root/alpha/deep"}
+	<-done
+	folderView(t, views, func(v DirectoryView) bool { return !v.Active })
 }

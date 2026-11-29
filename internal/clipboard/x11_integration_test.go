@@ -1,66 +1,22 @@
 package clipboard
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
-	"io"
 	"net"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"golang.design/x/x11"
+
+	"pkt.systems/lingon/internal/testutil"
 )
 
-// This optional interoperability check starts its own X server. It never uses
-// the test runner's DISPLAY, Xauthority, clipboard or desktop resources.
 func startClipboardXvfb(ctx context.Context, t *testing.T) (string, string) {
 	t.Helper()
-	xvfb := os.Getenv("LINGON_TEST_XVFB")
-	if xvfb == "" {
-		var err error
-		xvfb, err = exec.LookPath("Xvfb")
-		if err != nil {
-			t.Skip("Xvfb is required for X11 interoperability verification")
-		}
-	}
-	auth := filepath.Join(t.TempDir(), "Xauthority")
-	cookie := bytes.Repeat([]byte{42}, 16)
-	data := []byte{255, 255}
-	for _, field := range [][]byte{nil, nil, []byte("MIT-MAGIC-COOKIE-1"), cookie} {
-		data = binary.BigEndian.AppendUint16(data, uint16(len(field)))
-		data = append(data, field...)
-	}
-	if err := os.WriteFile(auth, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = r.Close() })
-	cmd := exec.CommandContext(ctx, xvfb, "-displayfd", "3", "-screen", "0", "320x240x24", "-nolisten", "tcp", "-auth", auth, "-noreset")
-	cmd.ExtraFiles = []*os.File{w}
-	cmd.Stdout = io.Discard
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		_ = w.Close()
-		t.Fatal(err)
-	}
-	_ = w.Close()
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	line, err := bufio.NewReader(r).ReadString('\n')
-	if err != nil {
-		t.Fatal("Xvfb readiness", err)
-	}
-	return ":" + strings.TrimSpace(line), auth
+	server := testutil.StartXvfb(ctx, t)
+	return server.Display, server.Authority
 }
 
 func TestClipboardX11INCRInteroperability(t *testing.T) {
@@ -69,13 +25,13 @@ func TestClipboardX11INCRInteroperability(t *testing.T) {
 	display, auth := startClipboardXvfb(ctx, t)
 	owner := NewX11(display, auth)
 	defer owner.Close()
-	reader := NewX11(display, auth)
+	reader := &X11{Display: display, Authority: auth}
 	for _, mime := range []string{"image/png", "image/jpeg"} {
 		img := testImage(t, mime, true)
 		if err := owner.Set(ctx, img); err != nil {
 			t.Fatal(err)
 		}
-		got, err := reader.Read(ctx)
+		got, err := reader.ReadTarget(ctx, mime)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +63,7 @@ func TestClipboardX11INCRInteroperability(t *testing.T) {
 		if err := closed.Set(ctx, testImage(t, "image/png", false)); err == nil {
 			t.Fatal("closed clipboard accepted Set")
 		}
-		got, err := reader.Read(ctx)
+		got, err := reader.ReadTarget(ctx, img.MIME)
 		if err != nil || !bytes.Equal(got.Data, img.Data) {
 			t.Fatal("closed owner changed another clipboard", err)
 		}
@@ -248,7 +204,7 @@ func TestClipboardX11VanishedReaderWrite(t *testing.T) {
 			owner.net = gate
 			img := testImage(t, "image/png", true)
 			done := make(chan struct{})
-			go func() { defer close(done); owner.serveSelection(img) }()
+			go func() { defer close(done); owner.serveSelection(selectionImage{Image: img}) }()
 			var release sync.Once
 			defer func() { release.Do(func() { close(gate.release) }); _ = owner.Close(); <-done }()
 			if err := reader.send(x11.ConvertSelection(reader.win, reader.atoms["CLIPBOARD"], reader.atoms["image/png"], reader.atoms["LINGON_CLIPBOARD"], 0)); err != nil {

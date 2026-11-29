@@ -238,6 +238,8 @@ func (c *Client) RunDetached(ctx context.Context) error {
 }
 
 func (c *Client) run(ctx context.Context, opts runOptions) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	c.restoreState()
 	if c.Logger == nil {
 		c.Logger = logging.Default()
@@ -424,13 +426,13 @@ func (c *Client) run(ctx context.Context, opts runOptions) error {
 	}
 
 	if opts.raw {
-		if enterAltScreen(c.clock(), c.stdoutWriter()) {
+		if enterAltScreen(ctx, c.clock(), c.stdoutWriter()) {
 			defer func() {
 				stopRender()
 				exitAltScreen(c.clock(), c.stdoutWriter())
 			}()
 		}
-		mouseMode := newTerminalMouseMode(c.clock(), c.stdoutWriter())
+		mouseMode := newTerminalMouseMode(ctx, c.clock(), c.stdoutWriter())
 		c.scrollbackMouse = mouseMode
 		defer func() {
 			stopRender()
@@ -451,9 +453,6 @@ func (c *Client) run(ctx context.Context, opts runOptions) error {
 
 	// Closing stdin must not change whether input shutdown needs a bounded wait.
 	inputIsTerminal := c.shouldWaitForSignals()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	go c.pingLoop(ctx, ws, cancel)
 
 	wsDone := make(chan struct{})
@@ -857,7 +856,7 @@ func (c *Client) renderLoading() {
 	if snap == nil {
 		snap = c.snapshotOrBlank()
 	}
-	c.renderSnapshotLocked(snap)
+	c.renderSnapshotLocked(c.windowOutputContext(), snap)
 }
 
 // SendInput forwards input bytes to the server.
@@ -964,7 +963,7 @@ func (c *Client) RenderCurrentFull() {
 		c.renderCache.Reset()
 	}
 	c.forceClear = false
-	c.renderSnapshotLocked(c.snapshotOrBlank())
+	c.renderSnapshotLocked(c.windowOutputContext(), c.snapshotOrBlank())
 }
 
 // RenderCurrentClear re-renders the last snapshot with a full clear.
@@ -1512,12 +1511,24 @@ func (c *Client) applyDiff(diff *protocolpb.Diff) *protocolpb.Snapshot {
 func (c *Client) renderSnapshot(snap *protocolpb.Snapshot) {
 	c.renderMu.Lock()
 	defer c.renderMu.Unlock()
-	c.renderSnapshotLocked(snap)
+	c.renderSnapshotLocked(c.windowOutputContext(), snap)
 }
 
-func (c *Client) renderSnapshotLocked(snap *protocolpb.Snapshot) {
+func (c *Client) renderSnapshotWithContext(ctx context.Context, snap *protocolpb.Snapshot) {
+	c.renderMu.Lock()
+	defer c.renderMu.Unlock()
+	c.renderSnapshotLocked(ctx, snap)
+}
+
+func (c *Client) renderSnapshotLocked(ctx context.Context, snap *protocolpb.Snapshot) {
+	if ctx == nil {
+		ctx = c.windowOutputContext()
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	if c.HasSnapshot() {
-		c.restoreTerminalLocked(snap)
+		c.restoreTerminalLocked(ctx, snap)
 	}
 	forceFull := c.forceClear
 	c.forceClear = false
@@ -1555,7 +1566,7 @@ func (c *Client) renderSnapshotLocked(snap *protocolpb.Snapshot) {
 		compositor.ApplyAction(mvu.ScrollbackPercentAction{Visible: scrollbackVisible, Percent: scrollPercent})
 	}
 	if c.renderDisabled {
-		c.renderDisabledSnapshot(viewSnap)
+		c.renderDisabledSnapshot(ctx, viewSnap)
 		return
 	}
 	now := c.clock().Now()
@@ -1616,7 +1627,7 @@ func (c *Client) renderSnapshotLocked(snap *protocolpb.Snapshot) {
 			"rows":                rows,
 		})
 	}
-	_ = writeAll(c.clock(), c.stdoutWriter(), rendered.Bytes)
+	_ = writeAll(ctx, c.clock(), c.stdoutWriter(), rendered.Bytes)
 	c.scheduleRedrawEffect(mvu.EffectKeyTabAutoHide, now, frame.TabDelay, false)
 	c.scheduleRedrawEffect(mvu.EffectKeyStateExpiry, now, frame.StateDelay, true)
 }
@@ -1628,10 +1639,10 @@ func (c *Client) startRenderLoop(ctx context.Context) func() {
 		return func() {}
 	}
 	ch := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(ctx)
 	c.renderReqCh = ch
 	c.renderStopped = false
 	c.renderReqMu.Unlock()
-	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 
 	go func() {
@@ -1647,7 +1658,7 @@ func (c *Client) startRenderLoop(ctx context.Context) func() {
 					return
 				}
 				c.renderDirty.Store(0)
-				c.renderCurrent()
+				c.renderSnapshotWithContext(ctx, c.snapshotOrBlank())
 				if c.renderDirty.Load() == 0 {
 					break
 				}
@@ -1849,10 +1860,10 @@ func protoScrollbackContentWidthLocked(c *Client) int {
 func (c *Client) RenderDisabled() {
 	c.renderMu.Lock()
 	defer c.renderMu.Unlock()
-	c.renderDisabledSnapshot(c.snapshotOrBlank())
+	c.renderDisabledSnapshot(c.windowOutputContext(), c.snapshotOrBlank())
 }
 
-func (c *Client) renderDisabledSnapshot(snap *protocolpb.Snapshot) {
+func (c *Client) renderDisabledSnapshot(ctx context.Context, snap *protocolpb.Snapshot) {
 	if snap == nil {
 		return
 	}
@@ -1877,7 +1888,7 @@ func (c *Client) renderDisabledSnapshot(snap *protocolpb.Snapshot) {
 		return
 	}
 	rendered := frame.Rendered
-	_ = writeAll(c.clock(), c.stdoutWriter(), rendered.Bytes)
+	_ = writeAll(ctx, c.clock(), c.stdoutWriter(), rendered.Bytes)
 	c.scheduleRedrawEffect(mvu.EffectKeyTabAutoHide, now, frame.TabDelay, false)
 }
 
@@ -2051,8 +2062,8 @@ func (c *Client) handleWall(wall *protocolpb.Wall) {
 		Message:  strings.TrimSpace(wall.Message),
 		Duration: timeout,
 	}})
-	c.RenderCurrent()
 	scheduler, ctx := c.effectRuntime()
+	c.renderSnapshotWithContext(ctx, c.snapshotOrBlank())
 	mvu.ScheduleActionEffect(mvu.ActionEffectPlan{
 		Scheduler: scheduler,
 		Ctx:       ctx,
@@ -2760,20 +2771,61 @@ func inputEndsLineAttach(data []byte) bool {
 	return last == '\r' || last == '\n'
 }
 
-func writeAll(clk clock.Clock, w io.Writer, data []byte) error {
+// windowOutputContext is called with renderMu held. Shared writers enforce the
+// live window's lifetime even while a cached tab's transport is disconnected.
+// Worker renders instead supply their own operation context explicitly.
+func (c *Client) windowOutputContext() context.Context {
+	if _, shared := c.stdoutWriter().(terminal.ContextWriter); shared {
+		return context.Background()
+	}
+	_, ctx := c.effectRuntime()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func writeAll(ctx context.Context, clk clock.Clock, w io.Writer, data []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if clk == nil {
 		clk = clock.New()
 	}
 	for len(data) > 0 {
-		n, err := w.Write(data)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var n int
+		var err error
+		if contextual, ok := w.(terminal.ContextWriter); ok {
+			n, err = contextual.WriteContext(ctx, data)
+		} else {
+			n, err = w.Write(data)
+		}
 		if n > 0 {
 			data = data[n:]
 		}
 		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+				if conn, ok := w.(syscall.Conn); ok {
+					if err := terminal.WaitWritable(ctx, conn); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			return err
 		}
 		if n == 0 {
-			clk.Sleep(5 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-clk.After(5 * time.Millisecond):
+			}
 		}
 	}
 	return nil
@@ -2783,21 +2835,28 @@ func restoreCursor(clk clock.Clock, w io.Writer) {
 	if w == nil {
 		return
 	}
-	_ = writeAll(clk, w, []byte("\x1b[0m\x1b[?25h"))
+	writeCleanup(clk, w, []byte("\x1b[0m\x1b[?25h"))
+}
+
+func writeCleanup(clk clock.Clock, w io.Writer, data []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_ = writeAll(ctx, clk, w, data)
 }
 
 type terminalMouseMode struct {
 	mu      sync.Mutex
+	ctx     context.Context
 	clk     clock.Clock
 	w       io.Writer
 	enabled bool
 }
 
-func newTerminalMouseMode(clk clock.Clock, w io.Writer) *terminalMouseMode {
+func newTerminalMouseMode(ctx context.Context, clk clock.Clock, w io.Writer) *terminalMouseMode {
 	if !isTerminalWriter(w) {
 		return &terminalMouseMode{}
 	}
-	return &terminalMouseMode{clk: clk, w: w}
+	return &terminalMouseMode{ctx: ctx, clk: clk, w: w}
 }
 
 func (m *terminalMouseMode) Set(enabled bool) {
@@ -2810,7 +2869,7 @@ func (m *terminalMouseMode) Set(enabled bool) {
 		return
 	}
 	if enabled {
-		if enableMouseReporting(m.clk, m.w) {
+		if enableMouseReporting(m.ctx, m.clk, m.w) {
 			m.enabled = true
 		}
 		return
@@ -2819,19 +2878,19 @@ func (m *terminalMouseMode) Set(enabled bool) {
 	m.enabled = false
 }
 
-func enterAltScreen(clk clock.Clock, w io.Writer) bool {
+func enterAltScreen(ctx context.Context, clk clock.Clock, w io.Writer) bool {
 	if !isTerminalWriter(w) {
 		return false
 	}
-	_ = writeAll(clk, w, []byte("\x1b[?1049h\x1b[H"))
+	_ = writeAll(ctx, clk, w, []byte("\x1b[?1049h\x1b[H"))
 	return true
 }
 
-func enableMouseReporting(clk clock.Clock, w io.Writer) bool {
+func enableMouseReporting(ctx context.Context, clk clock.Clock, w io.Writer) bool {
 	if !isTerminalWriter(w) {
 		return false
 	}
-	_ = writeAll(clk, w, []byte("\x1b[?1000h\x1b[?1006h"))
+	_ = writeAll(ctx, clk, w, []byte("\x1b[?1000h\x1b[?1006h"))
 	return true
 }
 
@@ -2839,14 +2898,14 @@ func exitAltScreen(clk clock.Clock, w io.Writer) {
 	if w == nil {
 		return
 	}
-	_ = writeAll(clk, w, []byte("\x1b[?1049l"))
+	writeCleanup(clk, w, []byte("\x1b[?1049l"))
 }
 
 func disableMouseReporting(clk clock.Clock, w io.Writer) {
 	if w == nil {
 		return
 	}
-	_ = writeAll(clk, w, []byte("\x1b[?1006l\x1b[?1000l"))
+	writeCleanup(clk, w, []byte("\x1b[?1006l\x1b[?1000l"))
 }
 
 func isTerminalWriter(w io.Writer) bool {

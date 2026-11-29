@@ -94,7 +94,7 @@ func newEndpointClockFixture(t *testing.T) *endpointClockFixture {
 	server, client := net.Pipe()
 	mock := clock.NewMock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	f := &endpointClockFixture{clock: mock, server: &clipboardServer{clock: mock, image: testImage(t, "image/png", false)}, conn: &endpointClockConn{Conn: server, clock: mock, reads: make(chan endpointReadEvent, 64), writes: make(chan uint64, 64)}, client: client, done: make(chan struct{}), ctx: ctx}
+	f := &endpointClockFixture{clock: mock, server: &clipboardServer{clock: mock, image: selectionImage{Image: testImage(t, "image/png", false)}}, conn: &endpointClockConn{Conn: server, clock: mock, reads: make(chan endpointReadEvent, 64), writes: make(chan uint64, 64)}, client: client, done: make(chan struct{}), ctx: ctx}
 	copy(f.server.cookie[:], bytes.Repeat([]byte{42}, 16))
 	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)

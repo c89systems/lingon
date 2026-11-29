@@ -128,6 +128,9 @@ func main() {
 		runHostEcho(*hostID)
 		return
 	}
+	if os.Getenv("LINGON_ANDROID_IMAGE_PROBE") == "1" && os.Getenv("DISPLAY") != "" {
+		log.Fatal("image probe harness must not inherit a desktop DISPLAY")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -351,6 +354,11 @@ func startHarness(ctx context.Context, opts harnessOptions) (*harness, error) {
 			}
 			shellPath := strings.TrimSpace(r.URL.Query().Get("shell"))
 			requestedID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+			imageProbe := r.URL.Query().Get("image_probe") == "1"
+			if imageProbe && (requestedID == "" || count != 1 || shellPath != "") {
+				http.Error(w, "image_probe requires one named default host", http.StatusBadRequest)
+				return
+			}
 			if requestedID != "" {
 				if normalized, err := headless.NormalizeSessionID(requestedID); err != nil || normalized != requestedID || count != 1 {
 					http.Error(w, "a valid session_id requires count=1", http.StatusBadRequest)
@@ -364,7 +372,7 @@ func startHarness(ctx context.Context, opts harnessOptions) (*harness, error) {
 				if requestedID == "" {
 					id, err = h.startHost(h.access, cols, rows, shellPath, initialLines)
 				} else {
-					id, err = h.startHostWithID(harnessHostOptions{ID: requestedID, Token: h.access, Cols: cols, Rows: rows, Shell: shellPath, InitialLines: initialLines})
+					id, err = h.startHostWithID(harnessHostOptions{ID: requestedID, Token: h.access, Cols: cols, Rows: rows, Shell: shellPath, InitialLines: initialLines, ImageProbe: imageProbe})
 				}
 				if err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -723,11 +731,15 @@ func (h *harness) startHost(token string, cols int, rows int, shellPath string, 
 type harnessHostOptions struct {
 	ID, Token, Shell         string
 	Cols, Rows, InitialLines int
+	ImageProbe               bool
 }
 
 func (h *harness) startHostWithID(opts harnessHostOptions) (string, error) {
 	if h.ctx.Err() != nil {
 		return "", h.ctx.Err()
+	}
+	if opts.ImageProbe && (os.Getenv("LINGON_ANDROID_IMAGE_PROBE") != "1" || os.Getenv("DISPLAY") != "") {
+		return "", fmt.Errorf("image probes require the isolated image test harness")
 	}
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
@@ -738,6 +750,9 @@ func (h *harness) startHostWithID(opts harnessHostOptions) (string, error) {
 	}
 	id := opts.ID
 	scriptPath, err := writeHostScript(h.baseDir, id, h.selfPath, opts.Shell, opts.InitialLines)
+	if opts.ImageProbe {
+		scriptPath, err = writeImageProbeScript(h.baseDir, id, h.selfPath)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1099,6 +1114,9 @@ func runHostEcho(id string) {
 		if n > 0 {
 			logf("read byte=%02x", buf[0])
 			output.printf("ECHO_%s %02x\r\n", id, buf[0])
+			if buf[0] == 0x16 && os.Getenv("LINGON_HOST_ECHO_IMAGE_PROBE") == "1" {
+				probeHostClipboard(ctx, output, id)
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {

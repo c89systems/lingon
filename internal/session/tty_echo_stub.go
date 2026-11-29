@@ -1,9 +1,10 @@
-//go:build !linux
+//go:build !linux && !darwin && !freebsd
 
 package session
 
 import "os"
 
-func disableTTYEcho(_ *os.File) (func(), error) {
-	return nil, nil
+func disableTTYEcho(_ *os.File) (restore func(), caretEcho bool, err error) {
+	// Without termios access, allow matching for a possible printable echo.
+	return nil, true, nil
 }

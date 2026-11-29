@@ -18,10 +18,13 @@ type Config struct {
 
 // ServerConfig configures the relay/server mode.
 type ServerConfig struct {
-	Listen             string          `mapstructure:"listen" yaml:"listen"`
-	DataDir            string          `mapstructure:"data_dir" yaml:"data_dir"`
-	UsersFile          string          `mapstructure:"users_file" yaml:"users_file"`
-	BasePath           string          `mapstructure:"base" yaml:"base"`
+	Listen string `mapstructure:"listen" yaml:"listen"`
+	// DataDir is the relay's exclusive state directory.
+	DataDir   string `mapstructure:"data_dir" yaml:"data_dir"`
+	UsersFile string `mapstructure:"users_file" yaml:"users_file"`
+	// BasePath prefixes the Web UI, HTTP API and WebSocket routes.
+	BasePath string `mapstructure:"base" yaml:"base"`
+	// ReplayHistoryBytes bounds the terminal history available for reconnect replay.
 	ReplayHistoryBytes int             `mapstructure:"replay_history_bytes" yaml:"replay_history_bytes"`
 	TLS                TLSConfig       `mapstructure:"tls" yaml:"tls"`
 	WebUI              WebUIConfig     `mapstructure:"webui" yaml:"webui"`
@@ -36,13 +39,17 @@ type WebUIConfig struct {
 
 // WallConfig configures relay wall notifications.
 type WallConfig struct {
-	Timeout       time.Duration `mapstructure:"timeout" yaml:"timeout"`
-	InactiveAfter string        `mapstructure:"inactive_after" yaml:"inactive_after"`
+	// Timeout sets the display duration for wall messages.
+	Timeout time.Duration `mapstructure:"timeout" yaml:"timeout"`
+	// InactiveAfter is a comma-separated sequence of inactivity durations.
+	InactiveAfter string `mapstructure:"inactive_after" yaml:"inactive_after"`
 }
 
 // ClientConfig configures client defaults.
 type ClientConfig struct {
+	// Endpoint is the default relay base URL for CLI clients.
 	Endpoint string `mapstructure:"endpoint" yaml:"endpoint"`
+	// AuthFile is the credential store, which can hold several relay endpoints.
 	AuthFile string `mapstructure:"auth_file" yaml:"auth_file"`
 	LogFile  string `mapstructure:"log_file" yaml:"log_file"`
 	// LoginNonInteractive forces non-interactive login mode for `lingon login`.
@@ -57,11 +64,13 @@ type TerminalConfig struct {
 	Theme                       string `mapstructure:"theme" yaml:"theme"`
 	HostnameOnly                bool   `mapstructure:"hostname_only" yaml:"hostname_only"`
 	DisableDesktopNotifications bool   `mapstructure:"disable_desktop_notifications" yaml:"disable_desktop_notifications"`
-	WallInactiveAfter           string `mapstructure:"wall_inactive_after" yaml:"wall_inactive_after"`
+	// WallInactiveAfter sets the inactivity cycle for locally managed sessions.
+	WallInactiveAfter string `mapstructure:"wall_inactive_after" yaml:"wall_inactive_after"`
 }
 
 // TLSConfig configures TLS behavior for the relay/server.
 type TLSConfig struct {
+	// Mode selects locally managed ("auto"), PEM bundle ("bundle") or ACME TLS.
 	Mode     string   `mapstructure:"mode" yaml:"mode"`
 	Bundle   []string `mapstructure:"bundle" yaml:"bundle"`
 	Hostname string   `mapstructure:"hostname" yaml:"hostname"`
@@ -111,7 +120,8 @@ func (l *Loader) SetConfigFile(path string) {
 	l.configFile = strings.TrimSpace(path)
 }
 
-// ReadInConfig reads configuration from file if available.
+// ReadInConfig reads the selected file. A missing default file is allowed,
+// while a missing file selected with SetConfigFile is an error.
 func (l *Loader) ReadInConfig() error {
 	if l.configFile != "" {
 		l.v.SetConfigFile(l.configFile)
@@ -129,7 +139,9 @@ func (l *Loader) ReadInConfig() error {
 	return nil
 }
 
-// Load reads configuration and unmarshals it into a Config struct.
+// Load reads configuration and decodes the current Viper settings into Config.
+// It resolves relative data, user, TLS, auth and log paths against the config
+// file's directory. Callers can register additional defaults on Viper().
 func (l *Loader) Load() (Config, error) {
 	if err := l.ReadInConfig(); err != nil {
 		return Config{}, err

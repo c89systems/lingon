@@ -17,8 +17,10 @@ type wallRequest struct {
 
 // WallResponse captures relay wall dispatch status.
 type WallResponse struct {
-	Status   string `json:"status"`
-	Sessions int    `json:"sessions"`
+	Status string `json:"status"`
+	// Sessions counts live sessions to which the relay dispatched the wall.
+	// The response does not confirm that individual clients displayed it.
+	Sessions int `json:"sessions"`
 }
 
 type wallInactivityRequest struct {
@@ -26,10 +28,11 @@ type wallInactivityRequest struct {
 	Enabled   *bool  `json:"enabled,omitempty"`
 }
 
-// WallInactivityResponse captures relay inactivity wall toggle status.
+// WallInactivityResponse reports the relay's resulting monitoring setting.
 type WallInactivityResponse struct {
-	SessionID     string `json:"session_id"`
-	Enabled       bool   `json:"enabled"`
+	SessionID string `json:"session_id"`
+	Enabled   bool   `json:"enabled"`
+	// InactiveAfter is a duration string. It is empty when monitoring is disabled.
 	InactiveAfter string `json:"inactive_after,omitempty"`
 }
 

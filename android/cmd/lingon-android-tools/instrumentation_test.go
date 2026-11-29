@@ -148,7 +148,7 @@ func TestInstrumentCommandRequiresProtocolAndADBSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, value := range []string{"-s\nemulator-owned\nshell\nam\ninstrument\n-w\n-r\n", "'endpoint'\n'https://localhost:1234/v1'", "'password'\n" + shellQuote(cfg.Users[0].Password), "'sessions'\n'a,b'", "'username2'\n'other'", "'host_cols'\n'120'", "'host_rows'\n'40'", "systems.pkt.lingon.test/androidx.test.runner.AndroidJUnitRunner"} {
+			for _, value := range []string{"-s\nemulator-owned\nshell\nam\ninstrument\n-w\n-r\n", "'endpoint'\n'https://10.0.2.2:1234/v1'", "'password'\n" + shellQuote(cfg.Users[0].Password), "'sessions'\n'a,b'", "'username2'\n'other'", "'host_cols'\n'120'", "'host_rows'\n'40'", "systems.pkt.lingon.test/androidx.test.runner.AndroidJUnitRunner"} {
 				if !strings.Contains(string(invocation), value) {
 					t.Fatalf("lost argument %q: %s", value, invocation)
 				}

@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +31,8 @@ import systems.pkt.lingon.data.certs.normalizeCertificateEndpointKey
 import systems.pkt.lingon.data.relay.RelaySession
 import systems.pkt.lingon.data.relay.AuthenticatedShareSession
 import systems.pkt.lingon.data.relay.RelayWebSocketClient
+import systems.pkt.lingon.data.relay.ClipboardImage
+import systems.pkt.lingon.data.relay.ClipboardImageTransfer
 import systems.pkt.lingon.notifications.NoopWallDeliveryCoordinator
 import systems.pkt.lingon.notifications.WallDeliveryCoordinator
 import systems.pkt.lingon.notifications.formatWallSource
@@ -70,6 +73,11 @@ class AppViewModel(
     private var sessionContextGeneration = 0L
     private var shareAuthenticationGeneration = 0L
     private var ws: WebSocket? = null
+    private data class ImagePickTarget(val sessionId: String, val endpoint: String, val shareToken: String?, val generation: Long)
+    private var imagePickTarget: ImagePickTarget? = null
+    private val imageTransfer = ClipboardImageTransfer()
+    private var imageUploadJob: Job? = null
+    private var imageUploadSocket: WebSocket? = null
     private var socketEvents: SocketEventInbox? = null
     private var socketOpen = false
     private var reconnectJob: Job? = null
@@ -669,6 +677,10 @@ class AppViewModel(
 
     private fun selectSession(sessionId: String, persistSelection: Boolean) {
         val current = _state.value
+        if (sessionId != current.activeSessionId) {
+            imagePickTarget = null
+            cancelImageUpload("session changed")
+        }
         val wallState = currentWallInactivityState(sessionId)
         if (sessionId == current.activeSessionId) {
             syncCurrentSessionCache()
@@ -758,6 +770,9 @@ class AppViewModel(
     }
 
     private fun clearSessionCaches() {
+        cancelImageUpload("session context changed")
+        imagePickTarget = null
+        _state.update { it.copy(imagePickerOpen = false) }
         sessionContextGeneration++
         createdSessionId = null
         _state.update { it.copy(sessionManagementBusy = false) }
@@ -1024,6 +1039,95 @@ class AppViewModel(
         sendProcessedInput(data.toByteArray())
     }
 
+    fun beginImagePick(): Boolean {
+        val state = _state.value
+        if (state.imagePickerOpen || state.imageUploadInProgress) return false
+        val error = when {
+            state.requiresAppUnlock -> "unlock required"
+            !state.canSendInput -> "view-only session"
+            state.activeSessionId.isNullOrBlank() || state.connectionState != ConnectionState.Connected || !socketOpen -> "not connected"
+            else -> null
+        }
+        if (error != null) {
+            showTransientStatus(error, StatusLevel.Warn)
+            return false
+        }
+        imagePickTarget = ImagePickTarget(state.activeSessionId!!, state.endpoint.trim(), state.shareToken, sessionContextGeneration)
+        _state.update { it.copy(imagePickerOpen = true) }
+        return true
+    }
+
+    /** A null source is a cancelled picker; loading runs on the I/O dispatcher. */
+    fun finishImagePick(source: (suspend () -> ClipboardImage)?) {
+        val target = imagePickTarget
+        imagePickTarget = null
+        _state.update { it.copy(imagePickerOpen = false) }
+        if (source == null) return
+        if (target == null || !imageTargetMatches(target)) {
+            showTransientStatus("Image paste: selected session changed", StatusLevel.Warn)
+            return
+        }
+        if (_state.value.imageUploadInProgress) return
+        _state.update { it.copy(imageUploadInProgress = true) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                showTransientStatus("Reading image")
+                val image = withContext(ioDispatcher) { source() }
+                // The picker can pause the activity while its connection recovers.
+                // Keep the logical target pinned, then bind the upload to one socket.
+                val ready = withTimeout(15_000L) {
+                    state.first { value ->
+                        !imageTargetMatches(target) || value.requiresAppUnlock || !value.canSendInput ||
+                            (value.connectionState == ConnectionState.Connected && !value.sessionSyncing && socketOpen && ws != null)
+                    }
+                }
+                check(imageTargetMatches(target)) { "Selected session changed" }
+                check(!ready.requiresAppUnlock && ready.canSendInput) { "Control unavailable" }
+                val socket = checkNotNull(ws) { "Not connected" }
+                imageUploadSocket = socket
+                resetScrollbackView()
+                showTransientStatus("Uploading image")
+                imageTransfer.send(image, send = { chunk ->
+                    if (!chunk.cancel) {
+                        check(imageTargetMatches(target) && ws === socket && socketOpen && !_state.value.requiresAppUnlock && _state.value.canSendInput) { "Image connection changed" }
+                    }
+                    wsClient.sendClipboard(socket, chunk)
+                }, onProgress = { progress ->
+                    if (progress < 100) showTransientStatus("Uploading image: $progress%")
+                })
+                _state.update { it.copy(localInputNonce = it.localInputNonce + 1) }
+                showTransientStatus("Image pasted")
+            } catch (err: TimeoutCancellationException) {
+                if (imageTargetMatches(target)) showTransientStatus("Image paste timed out", StatusLevel.Error)
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                if (imageTargetMatches(target)) showTransientStatus("Image paste: ${err.message ?: "failed"}", StatusLevel.Error)
+            }
+        }
+        imageUploadJob = job
+        // Also runs when cancellation happens before the coroutine body starts.
+        job.invokeOnCompletion {
+            if (imageUploadJob === job) {
+                imageUploadJob = null
+                imageUploadSocket = null
+                _state.update { it.copy(imageUploadInProgress = false) }
+            }
+        }
+        job.start()
+    }
+
+    private fun imageTargetMatches(target: ImagePickTarget): Boolean {
+        val state = _state.value
+        return target.generation == sessionContextGeneration && target.endpoint == state.endpoint.trim() &&
+            target.sessionId == state.activeSessionId && target.shareToken == state.shareToken
+    }
+
+    private fun cancelImageUpload(reason: String) {
+        imageTransfer.cancel(reason)
+        imageUploadJob?.cancel(CancellationException(reason))
+    }
+
     fun sendRawBytes(bytes: ByteArray) {
         if (bytes.isEmpty()) return
         if (_state.value.requiresAppUnlock) {
@@ -1162,7 +1266,9 @@ class AppViewModel(
         // reuse its ID, but must not inherit its replay cursor or scrollback.
         sessionCaches.remove(sessionId)
         val wasActive = before.activeSessionId == sessionId || activeConnection?.sessionId == sessionId
+        if (imagePickTarget?.sessionId == sessionId) imagePickTarget = null
         if (wasActive) {
+            cancelImageUpload("session closed")
             stopReconnect()
             stopSessionPoll()
             suppressReconnect = true
@@ -1444,6 +1550,10 @@ class AppViewModel(
 
             override fun onFrame(webSocket: WebSocket, frame: systems.pkt.lingon.protocol.Frame) {
                 onCurrent(webSocket) {
+                    if (frame.hasClipboard()) {
+                        imageTransfer.receive(frame.clipboard)
+                        return@onCurrent
+                    }
                     if (frame.seq != 0L) {
                         lastSeq = frame.seq
                     }
@@ -1587,6 +1697,10 @@ class AppViewModel(
                     frame.hasControl() -> {
                         val holder = frame.control.holderClientId
                         val hasControl = holder.isNotBlank() && holder == clientId
+                        if (_state.value.hasControl && !hasControl && imageUploadJob?.isActive == true) {
+                            cancelImageUpload("control changed")
+                            showTransientStatus("Image paste cancelled: control changed", StatusLevel.Warn)
+                        }
                         if (isLoggable("lingon-term", Log.DEBUG)) {
                             Log.d(
                                 "lingon-term",
@@ -1792,6 +1906,7 @@ class AppViewModel(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable?, response: Response?) {
                 onCurrent(webSocket) {
+                    if (imageUploadSocket === webSocket) cancelImageUpload("connection lost")
                     ws = null
                     socketOpen = false
                     events.close()
@@ -1814,6 +1929,7 @@ class AppViewModel(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String?) {
                 onCurrent(webSocket) {
+                    if (imageUploadSocket === webSocket) cancelImageUpload("connection closed")
                     ws = null
                     socketOpen = false
                     events.close()
@@ -1873,6 +1989,7 @@ class AppViewModel(
     }
 
     private fun closeWebSocket(reason: String) {
+        if (imageUploadSocket != null) cancelImageUpload(reason)
         shareAuthenticationGeneration++
         socketEvents?.close()
         socketEvents = null

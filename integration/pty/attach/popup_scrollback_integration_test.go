@@ -3,12 +3,15 @@
 package integrationptyattach_test
 
 import (
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"pkt.systems/lingon/internal/protocolpb"
 	"pkt.systems/lingon/internal/ptytest"
 )
 
@@ -29,7 +32,22 @@ done
 	}
 	for _, mode := range []string{"host", "relay-attach", "local-attach", "local-restore"} {
 		t.Run(mode, func(t *testing.T) {
-			h := newHarness(t)
+			var opts []ptytest.HarnessOption
+			var releaseRegistration func()
+			if mode == "relay-attach" {
+				registration := make(chan struct{})
+				releaseRegistration = sync.OnceFunc(func() { close(registration) })
+				opts = append(opts, ptytest.WithRequestHook(func(r *http.Request) {
+					if r.URL.Path == "/ws/host" {
+						select {
+						case <-registration:
+						case <-r.Context().Done():
+						}
+					}
+				}))
+				defer releaseRegistration()
+			}
+			h := newHarness(t, opts...)
 			cfg := filepath.Join(shortHomeDir(t), ".lingon")
 			cleanupManagedTerminals(t, cfg)
 			var viewer *ptytest.PTYSession
@@ -50,6 +68,20 @@ done
 			t.Cleanup(viewer.Cancel)
 			popupScreen(t, viewer, func(s ptytest.Screen) bool { return s.Contains("FIRST-PROMPT>") })
 			if mode == "relay-attach" {
+				// Observe the live prompt before registration and then wait
+				// for the relay to announce the newly published session.
+				first := true
+				h.WaitForRelaySessions(func(sessions []*protocolpb.SessionInfo) bool {
+					if first {
+						first = false
+						if len(sessions) != 0 {
+							t.Fatalf("session list visible before registration was released: %v", sessions)
+						}
+						releaseRegistration()
+						return false
+					}
+					return len(sessions) == 1 && sessions[0].GetId() == "popup-history"
+				})
 				viewer = h.StartMultiAttach(ptytest.MultiAttachOptions{SessionID: "popup-history", Cols: 100, Rows: 20})
 				t.Cleanup(viewer.Cancel)
 				popupScreen(t, viewer, func(s ptytest.Screen) bool { return s.Contains("FIRST-PROMPT>") })

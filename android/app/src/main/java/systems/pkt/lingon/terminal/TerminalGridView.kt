@@ -3,8 +3,12 @@ package systems.pkt.lingon.terminal
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.RectF
 import android.text.TextPaint
 import android.util.AttributeSet
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -23,7 +27,11 @@ import systems.pkt.lingon.MaxTerminalZoom
 import systems.pkt.lingon.MinTerminalFontSizeSp
 import systems.pkt.lingon.MinTerminalZoom
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -71,12 +79,17 @@ class TerminalGridView @JvmOverloads constructor(
     private var selectionMoved: Boolean = false
     private var selectionMultiTouch: Boolean = false
     private var selectionTouchAnchor: TerminalCell? = null
+    private var selectionHandleOffset: PointF? = null
+    private var selectionHold: Job? = null
     private var selectionDownX = 0f
     private var selectionDownY = 0f
     private val selectionTouchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val selectionHandles = TerminalSelectionHandles(context)
+    private val selectionToolbar = TerminalSelectionToolbar(this, ::selectedText, ::selectAll)
     internal var selectionScrollDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
         set(value) {
             selectionAutoScroll.stop()
+            selectionHold?.cancel()
             field = value
             selectionAutoScroll = TerminalSelectionAutoScroll(value, ::scrollSelectionAtEdge)
         }
@@ -193,6 +206,7 @@ class TerminalGridView @JvmOverloads constructor(
     private var paintBold: TextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private var paintItalic: TextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private var paintBoldItalic: TextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+    private val glyphBounds = LruCache<GlyphKey, Rect>(512)
 
     private var cellWidth = 0f
     private var cellHeight = 0f
@@ -214,6 +228,7 @@ class TerminalGridView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        selectionToolbar.dismiss()
         resetSelectionGesture()
         super.onDetachedFromWindow()
     }
@@ -244,14 +259,13 @@ class TerminalGridView @JvmOverloads constructor(
             val historyResize = previous != null && snapshot != null && previous.cols == snapshot.cols &&
                 snapshot.rows - previous.rows == historyDelta
             if (previous == null || snapshot == null || previous.cols != snapshot.cols || (!historyResize && previous.rows != snapshot.rows)) {
-                selection = null
-                if (selectionMode) resetSelectionGesture()
+                if (selectionMode) clearSelection()
             } else if (historyDelta != 0) {
                 val hadSelection = selection != null
                 selection = selection?.shiftedRows(historyDelta, snapshot.rows)
                 selectionBeforeTouch = selectionBeforeTouch?.shiftedRows(historyDelta, snapshot.rows)
                 selectionTouchAnchor = selectionTouchAnchor?.shiftedRows(historyDelta, snapshot.rows)
-                if (hadSelection && selection == null) resetSelectionGesture()
+                if (hadSelection && selection == null) clearSelection()
             }
             this.snapshot = snapshot
             snapshotChanged = true
@@ -378,9 +392,14 @@ class TerminalGridView @JvmOverloads constructor(
         selectionMode = enabled
         // One-finger drags select in FN mode; only a real pinch should zoom.
         scaleDetector.isQuickScaleEnabled = !enabled
-        selection = null
-        resetSelectionGesture()
+        clearSelection()
         invalidate()
+    }
+
+    fun copySelectedText() = selectionToolbar.copy()
+
+    fun setOnSelectionPaste(listener: ((String) -> Unit)?) {
+        selectionToolbar.onPaste = listener
     }
 
     fun selectedText(): String? {
@@ -414,6 +433,9 @@ class TerminalGridView @JvmOverloads constructor(
     fun getViewportHeightForTesting(): Int = effectiveViewportHeightPx()
 
     fun getPhysicalHeightForTesting(): Int = height
+
+    internal fun getSelectionHandleBoundsForTesting(edge: SelectionHandle): Rect? =
+        selectionHandleLayouts().firstOrNull { it.edge == edge }?.bounds
 
     fun getSizeChangeInvalidateCountForTesting(): Int = sizeChangeInvalidateCountForTesting
 
@@ -596,8 +618,11 @@ class TerminalGridView @JvmOverloads constructor(
 
     private fun resetSelectionGesture() {
         selectionAutoScroll.stop()
+        selectionHold?.cancel()
+        selectionHold = null
         selectionBeforeTouch = null
         selectionTouchAnchor = null
+        selectionHandleOffset = null
         selectionDragActive = false
         selectionMoved = false
         selectionMultiTouch = false
@@ -606,9 +631,99 @@ class TerminalGridView @JvmOverloads constructor(
 
     private fun updateSelectionFocus() {
         val anchor = selectionTouchAnchor ?: return
-        val focus = cellAtScreenPoint(lastTouchX, lastTouchY) ?: return
+        val offset = selectionHandleOffset
+        val focus = cellAtScreenPoint(
+            selectionFocusCoordinate(lastTouchX, selectionDownX, offset?.x ?: 0f, width, scaledCellWidth),
+            selectionFocusCoordinate(
+                lastTouchY, selectionDownY, offset?.y ?: 0f, effectiveViewportHeightPx(), scaledCellHeight,
+            ),
+        ) ?: return
         selection = TerminalSelection(anchor, focus)
         invalidate()
+    }
+
+    private fun selectionFocusCoordinate(
+        touch: Float,
+        grab: Float,
+        offset: Float,
+        viewportSize: Int,
+        cellSize: Float,
+    ): Float {
+        if (offset == 0f) return touch
+        val towardStart = offset > 0f
+        val lastPixel = viewportSize - 1f
+        val grabDistance = if (towardStart) grab else lastPixel - grab
+        val taperWidth = minOf(grabDistance, abs(offset) + cellSize)
+        if (taperWidth <= 0f) return touch + offset
+        // Keep the grab stable, then reduce the offset as the finger approaches
+        // the edge that the offset would otherwise make unreachable.
+        val distanceToEdge = if (towardStart) touch else lastPixel - touch
+        val fraction = (distanceToEdge / taperWidth).coerceIn(0f, 1f)
+        return touch + offset * fraction
+    }
+
+    private fun clearSelection() {
+        selection = null
+        selectionToolbar.dismiss()
+        resetSelectionGesture()
+    }
+
+    private fun selectAll() {
+        val snap = snapshot ?: return
+        if (snap.cols <= 0 || snap.rows <= 0) return
+        selection = TerminalSelection(TerminalCell(0, 0), TerminalCell(snap.rows - 1, snap.cols - 1))
+        invalidate()
+    }
+
+    private fun cellBounds(cell: TerminalCell): RectF {
+        val left = cell.col * scaledCellWidth - cameraOffsetXPx
+        val top = cell.row * scaledCellHeight - cameraOffsetYPx
+        val span = if (snapshot?.isWideContinuation(cell.row, cell.col + 1) == true) 2 else 1
+        return RectF(left, top, left + span * scaledCellWidth, top + scaledCellHeight)
+    }
+
+    private fun selectionHandleLayouts(): List<TerminalSelectionHandles.Handle> {
+        val range = selection ?: return emptyList()
+        val viewportHeight = effectiveViewportHeightPx()
+        val start = selectionHandles.layout(SelectionHandle.Start, cellBounds(range.start), width, viewportHeight)
+        val end = selectionHandles.layout(SelectionHandle.End, cellBounds(range.end), width, viewportHeight)
+        if (start != null && end != null) selectionHandles.separate(start, end, width)
+        return listOfNotNull(start, end)
+    }
+
+    private fun beginSelectionTouch(x: Float, y: Float) {
+        val range = selection
+        val handle = selectionHandles.hit(selectionHandleLayouts(), x, y, selectionTouchSlop)
+        if (range != null && handle != null) {
+            val (moving, fixed) = if (handle == SelectionHandle.Start) range.start to range.end else range.end to range.start
+            val cell = cellBounds(moving)
+            // A handle sits beside the text. Keep the original grab offset so
+            // its first movement does not jump to the row under the finger.
+            selectionHandleOffset = PointF(
+                cell.left + scaledCellWidth / 2f - x,
+                cell.centerY() - y,
+            )
+            selectionTouchAnchor = fixed
+            selectionDragActive = true
+            return
+        }
+        val cell = cellAtScreenPoint(x, y) ?: return
+        selectionTouchAnchor = cell
+        selectionDragActive = true
+        if (range == null) selection = TerminalSelection(cell, cell)
+        if (range?.contains(cell.row, cell.col) == true) {
+            selectionHold = CoroutineScope(selectionScrollDispatcher).launch {
+                delay(ViewConfiguration.getLongPressTimeout().toLong())
+                val anchor = selectionTouchAnchor ?: return@launch
+                if (selection?.contains(anchor.row, anchor.col) != true) return@launch
+                val bounds = Rect()
+                cellBounds(anchor).roundOut(bounds)
+                if (bounds.intersect(0, 0, width, effectiveViewportHeightPx()) && selectionToolbar.show(bounds)) {
+                    selectionDragActive = false
+                    performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                }
+            }
+        }
     }
 
     private fun selectionEdgeX(): Int = TerminalSelectionAutoScroll.edgeDirection(lastTouchX, width.toFloat(), max(scaledCellWidth, (24f * resources.displayMetrics.density)))
@@ -642,14 +757,12 @@ class TerminalGridView @JvmOverloads constructor(
     private fun onSelectionTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                selectionToolbar.dismiss()
                 resetSelectionGesture()
                 pendingScrollbackEntryRows = 0
                 pendingScrollbackEntryYPx = 0f
                 selectionBeforeTouch = selection
-                selectionTouchAnchor = cellAtScreenPoint(event.x, event.y)
-                selectionDragActive = selectionTouchAnchor != null
-                // Preserve an existing range until a real one-finger drag starts.
-                if (selection == null) selectionTouchAnchor?.let { selection = TerminalSelection(it, it) }
+                beginSelectionTouch(event.x, event.y)
                 selectionDownX = event.x
                 selectionDownY = event.y
                 lastTouchX = event.x
@@ -661,6 +774,8 @@ class TerminalGridView @JvmOverloads constructor(
                 invalidate()
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                selectionHold?.cancel()
+                selectionToolbar.dismiss()
                 if (!selectionMultiTouch && !selectionMoved) selection = selectionBeforeTouch
                 // A second finger freezes the range just drawn, rather than
                 // rolling it back to the range from before this gesture.
@@ -686,7 +801,10 @@ class TerminalGridView @JvmOverloads constructor(
                     lastTouchX = event.x
                     lastTouchY = event.y
                     if (!selectionMoved && (abs(event.x - selectionDownX) > selectionTouchSlop ||
-                        abs(event.y - selectionDownY) > selectionTouchSlop)) selectionMoved = true
+                        abs(event.y - selectionDownY) > selectionTouchSlop)) {
+                        selectionMoved = true
+                        selectionHold?.cancel()
+                    }
                     if (selectionMoved) updateSelectionFocus()
                     updateSelectionAutoScroll()
                 }
@@ -703,7 +821,7 @@ class TerminalGridView @JvmOverloads constructor(
                 if (selectionDragActive) {
                     lastTouchX = event.x
                     lastTouchY = event.y
-                    if (selectionMoved) updateSelectionFocus() else {
+                    if (selectionMoved || selectionHandleOffset != null) updateSelectionFocus() else {
                         val anchor = selectionTouchAnchor
                         val focus = cellAtScreenPoint(event.x, event.y)
                         if (anchor != null && focus != null) selection = TerminalSelection(anchor, focus)
@@ -713,6 +831,7 @@ class TerminalGridView @JvmOverloads constructor(
                     }
                 }
                 resetSelectionGesture()
+                invalidate()
             }
             MotionEvent.ACTION_CANCEL -> {
                 if (!selectionMultiTouch) selection = selectionBeforeTouch
@@ -731,7 +850,8 @@ class TerminalGridView @JvmOverloads constructor(
 
     private fun cellAtScreenPoint(x: Float, y: Float): TerminalCell? {
         val snap = snapshot ?: return null
-        if (scaledCellWidth <= 0f || scaledCellHeight <= 0f || width <= 0 || effectiveViewportHeightPx() <= 0) return null
+        if (snap.cols <= 0 || snap.rows <= 0 ||
+            scaledCellWidth <= 0f || scaledCellHeight <= 0f || width <= 0 || effectiveViewportHeightPx() <= 0) return null
         var col = floor((cameraOffsetXPx + x.coerceIn(0f, width.toFloat() - 1f)) / scaledCellWidth)
             .toInt().coerceIn(0, snap.cols - 1)
         val row = floor((cameraOffsetYPx + y.coerceIn(0f, effectiveViewportHeightPx().toFloat() - 1f)) / scaledCellHeight)
@@ -938,7 +1058,8 @@ class TerminalGridView @JvmOverloads constructor(
         val underlineY = cellH - 2f
         var y = startRow
         while (y < endRowExclusive) {
-            var x = startCol
+            // The viewport can start on the second cell of a wide glyph.
+            var x = if (snap.isWideContinuation(y, startCol)) startCol - 1 else startCol
             while (x < endColExclusive) {
                 val idx = y * cols + x
                 val attr = CellAttr(
@@ -948,7 +1069,7 @@ class TerminalGridView @JvmOverloads constructor(
                 )
                 val grapheme = snap.graphemes?.getOrElse(idx) { "" } ?: ""
                 val rune = snap.runes.getOrElse(idx) { 32 }
-                val skipNext = x + 1 < endColExclusive && snap.isWideContinuation(y, x + 1)
+                val wide = snap.isWideContinuation(y, x + 1)
 
                 val text = if (attr.mode and MODE_HIDDEN != 0) {
                     ""
@@ -969,7 +1090,7 @@ class TerminalGridView @JvmOverloads constructor(
                     fg = applyFaint(fg)
                 }
                 val selected = selection?.contains(y, x) == true ||
-                    (skipNext && selection?.contains(y, x + 1) == true)
+                    (wide && selection?.contains(y, x + 1) == true)
                 if (selected) {
                     fg = androidx.compose.ui.graphics.Color.Black
                     bg = androidx.compose.ui.graphics.Color.White
@@ -978,13 +1099,17 @@ class TerminalGridView @JvmOverloads constructor(
                 val left = x * cellW
                 val top = y * cellH
                 bgPaint.color = bg.toArgb()
-                val paintedCells = if (skipNext) 2 else 1
+                val paintedCells = if (wide) 2 else 1
                 canvas.drawRect(left, top, left + cellW * paintedCells, top + cellH, bgPaint)
 
                 if (text.isNotEmpty()) {
                     val paint = resolvePaint(attr.mode)
                     paint.color = fg.toArgb()
-                    canvas.drawText(text, left, top + baseline, paint)
+                    if (grapheme.isNotEmpty() || rune > 0x7e) {
+                        drawUnicodeGlyph(canvas, text, paint, left, top, cellW * paintedCells)
+                    } else {
+                        canvas.drawText(text, left, top + baseline, paint)
+                    }
                 }
 
                 if (attr.mode and MODE_UNDERLINE != 0 || linkAt(y, x) != null) {
@@ -993,7 +1118,7 @@ class TerminalGridView @JvmOverloads constructor(
                     canvas.drawLine(left, yLine, left + cellW, yLine, linePaint)
                 }
 
-                x += if (skipNext) 2 else 1
+                x += paintedCells
             }
             y += 1
         }
@@ -1027,6 +1152,37 @@ class TerminalGridView @JvmOverloads constructor(
                 canvas.drawRect(left.toFloat(), top, minOf(left + 8, width).toFloat(), top + 1f, bgPaint)
             }
         }
+        for (handle in selectionHandleLayouts()) selectionHandles.draw(canvas, handle)
+    }
+
+    private data class GlyphKey(val text: String, val paint: TextPaint)
+
+    private fun drawUnicodeGlyph(canvas: Canvas, text: String, paint: TextPaint, left: Float, top: Float, width: Float) {
+        val key = GlyphKey(text, paint)
+        val ink = glyphBounds.get(key) ?: Rect().also {
+            paint.getTextBounds(text, 0, text.length, it)
+            glyphBounds.put(key, it)
+        }
+        // Fallback fonts can paint wider or taller than the monospace grid.
+        // Fit the complete ink while keeping the cell span assigned by the host.
+        if (ink.isEmpty || (ink.left >= 0 && ink.right <= width &&
+                baseline + ink.top >= 0 && baseline + ink.bottom <= cellHeight)) {
+            canvas.drawText(text, left, top + baseline, paint)
+            return
+        }
+
+        val scale = minOf(1f, width / ink.width(), cellHeight / ink.height())
+        val x = if (scale < 1f) {
+            (width - ink.width() * scale) / 2f - ink.left * scale
+        } else {
+            0f.coerceIn(-ink.left.toFloat(), width - ink.right)
+        }
+        val y = max(-ink.top * scale, min(baseline, cellHeight - ink.bottom * scale))
+        val checkpoint = canvas.save()
+        canvas.translate(left + x, top + y)
+        canvas.scale(scale, scale)
+        canvas.drawText(text, 0f, 0f, paint)
+        canvas.restoreToCount(checkpoint)
     }
 
     private fun resolvePaint(mode: Int): TextPaint {
@@ -1046,6 +1202,7 @@ class TerminalGridView @JvmOverloads constructor(
     }
 
     private fun updatePaintsPx(sizePx: Float) {
+        glyphBounds.evictAll()
         val minPx = spToPx(minFontSizeSp.toFloat())
         val maxPx = spToPx(MaxTerminalRenderFontSizeSp.toFloat())
         val clamped = sizePx.coerceIn(minPx, maxPx)

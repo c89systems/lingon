@@ -12,7 +12,8 @@ import (
 	"pkt.systems/pslog"
 )
 
-// SendInputOptions configures a non-interactive attach input session.
+// SendInputOptions selects a terminal and the input to send without a TUI.
+// Provide Endpoint or UnixSocket, and SessionID or ShareToken.
 type SendInputOptions struct {
 	Endpoint       string
 	UnixSocket     string
@@ -20,14 +21,23 @@ type SendInputOptions struct {
 	AccessToken    string
 	ShareToken     string
 	RequestControl bool
-	Tokens         []string
-	NoNewline      bool
-	TLSDir         string
-	Insecure       bool
-	Logger         pslog.Logger
+	// Tokens are joined with spaces and split into commands at semicolons.
+	// Key tokens such as {C-C}, {ENTER} and {UP} expand to terminal input.
+	// {W<duration>} pauses for a Go duration, for example {W250ms}.
+	// The other supported key names are ESC, TAB, BS, DEL, DOWN, LEFT and RIGHT,
+	// along with C-A through C-Z.
+	Tokens []string
+	// NoNewline suppresses the automatic newline after each command.
+	// Explicit {ENTER} tokens still send a newline.
+	NoNewline bool
+	TLSDir    string
+	Insecure  bool
+	Logger    pslog.Logger
 }
 
-// SendInput connects to a session and sends input tokens, then disconnects.
+// SendInput connects to a terminal, sends the expanded input and disconnects.
+// It discards terminal output and does not report command completion or status.
+// A Ctrl+V key sent this way uses the target's existing clipboard.
 func SendInput(ctx context.Context, opts SendInputOptions) error {
 	if opts.Endpoint == "" && opts.UnixSocket == "" {
 		return fmt.Errorf("endpoint is required")

@@ -264,7 +264,7 @@ func instrumentArguments(cfg harnessConfig, classes string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	endpoint = strings.Replace(endpoint, "127.0.0.1", "localhost", 1)
+	endpoint = emulatorRelayEndpoint(endpoint)
 	ca, err := os.ReadFile(cfg.CACertPath)
 	if err != nil {
 		return nil, err

@@ -36,6 +36,7 @@ type localSession struct {
 	shell             string
 	term              string
 	clipboardMu       sync.Mutex
+	clipboardMode     clipboard.EndpointMode
 	clipboardEndpoint *clipboard.Endpoint
 	clipboardHandler  *clipboard.Handler
 
@@ -102,7 +103,7 @@ type localSession struct {
 	oscDefaultFg     string
 	oscDefaultBg     string
 	oscDefaultCursor string
-	oscEchoState     oscEchoParser
+	oscEcho          oscEchoMatcher // owned by the PTY output path
 
 	recentInputMu sync.Mutex
 	recentInput   []byte
@@ -453,6 +454,7 @@ type localSessionOptions struct {
 	DefaultFg         string
 	DefaultBg         string
 	DefaultCursor     string
+	ClipboardMode     clipboard.EndpointMode
 	AllowRemoteResize bool
 }
 
@@ -472,6 +474,7 @@ func newLocalSession(parent context.Context, opts localSessionOptions) *localSes
 		name:              sessionmanage.NormalizeName(opts.Name),
 		shell:             opts.Shell,
 		term:              opts.Term,
+		clipboardMode:     opts.ClipboardMode,
 		cols:              opts.Cols,
 		rows:              opts.Rows,
 		scrollbackLines:   opts.ScrollbackLines,
@@ -1012,14 +1015,21 @@ func (s *localSession) writePTYWithMode(ctx context.Context, data []byte, disabl
 	if ptyFile == nil {
 		return 0, errPTYNotReady
 	}
-	restoreEcho := func() {}
+	expectEcho := false
 	if disableEcho && termiosFile != nil {
-		if restore, err := disableTTYEcho(termiosFile); err == nil && restore != nil {
-			restoreEcho = restore
+		restore, caretEcho, err := disableTTYEcho(termiosFile)
+		expectEcho = caretEcho || err != nil
+		if restore != nil {
+			defer restore()
 		}
 	}
-	defer restoreEcho()
-	return pty.NewWriter(ptyFile, s.clock).Write(ctx, data)
+	n, err := pty.NewWriter(ptyFile, s.clock).Write(ctx, data)
+	if expectEcho && n == len(data) {
+		// Replies are written by the output reader before its next read.
+		// User input cannot tell us whether the echo is queued or consumed.
+		s.oscEcho.expectReply(data)
+	}
+	return n, err
 }
 
 func (s *localSession) sendRemoteEOF() error {
@@ -1165,7 +1175,7 @@ func (s *localSession) closePTY() {
 }
 
 func (s *localSession) runOnce(ctx context.Context) error {
-	endpoint, err := clipboard.NewEndpoint(ctx, os.Getenv("DISPLAY"), os.Getenv("XAUTHORITY"))
+	endpoint, err := clipboard.NewEndpointFromEnv(ctx, s.clipboardMode)
 	if err != nil {
 		s.reportStartup(err)
 		return fmt.Errorf("start session clipboard: %w", err)
@@ -1224,6 +1234,7 @@ func (s *localSession) runOnce(ctx context.Context) error {
 		s.rows = 24
 	}
 
+	s.oscEcho = oscEchoMatcher{}
 	s.emulator = emu.New(s.cols, s.rows)
 	if emuImpl, ok := s.emulator.(*emu.Emulator); ok {
 		if s.trace != nil {
@@ -2109,6 +2120,7 @@ func (s *localSession) filterOSCOutput(data []byte) []byte {
 	if len(data) == 0 {
 		return nil
 	}
+	var queries []int
 	for _, b := range data {
 		code, payload, raw, ok := s.oscState.Feed(b)
 		if !ok {
@@ -2119,10 +2131,16 @@ func (s *localSession) filterOSCOutput(data []byte) []byte {
 			continue
 		}
 		if payload == "?" {
-			s.respondToOSCQuery(code)
+			queries = append(queries, code)
 		}
 	}
-	return s.filterOSCEcho(s.oscState.DrainPassthrough())
+	// These bytes were read before we could send any of the new replies.
+	// They can finish older echo windows, and must leave the new ones intact.
+	filtered := s.oscEcho.filter(s.oscState.DrainPassthrough())
+	for _, code := range queries {
+		s.respondToOSCQuery(code)
+	}
+	return filtered
 }
 
 func (s *localSession) shouldSuppressOSC(code int) bool {
@@ -2156,16 +2174,6 @@ func (s *localSession) respondToOSCQuery(code int) {
 		})
 	}
 	_, _ = s.writeTerminalReply(resp)
-}
-
-func (s *localSession) filterOSCEcho(data []byte) []byte {
-	if len(data) == 0 {
-		return nil
-	}
-	for _, b := range data {
-		s.oscEchoState.Feed(b)
-	}
-	return s.oscEchoState.DrainPassthrough()
 }
 
 func (s *localSession) setOscDefaults(fg, bg, cursor string) {
@@ -2307,91 +2315,6 @@ func parseOSCQuery(buf []byte) (int, string, bool) {
 		return code, string(buf[i+1:]), true
 	}
 	return code, "", true
-}
-
-type oscEchoParser struct {
-	state       int
-	raw         []byte
-	code        int
-	digits      int
-	passthrough []byte
-}
-
-func (p *oscEchoParser) reset() {
-	p.state = 0
-	p.raw = p.raw[:0]
-	p.code = 0
-	p.digits = 0
-}
-
-func (p *oscEchoParser) flushRaw() {
-	if len(p.raw) > 0 {
-		p.passthrough = append(p.passthrough, p.raw...)
-	}
-	p.reset()
-}
-
-func (p *oscEchoParser) Feed(b byte) {
-	switch p.state {
-	case 0:
-		if b == '^' {
-			p.state = 1
-			p.raw = p.raw[:0]
-			p.raw = append(p.raw, b)
-			return
-		}
-		p.passthrough = append(p.passthrough, b)
-	case 1:
-		p.raw = append(p.raw, b)
-		if b == '[' {
-			p.state = 2
-			return
-		}
-		p.flushRaw()
-	case 2:
-		p.raw = append(p.raw, b)
-		if b == ']' {
-			p.state = 3
-			p.code = 0
-			p.digits = 0
-			return
-		}
-		p.flushRaw()
-	case 3:
-		p.raw = append(p.raw, b)
-		switch {
-		case b >= '0' && b <= '9':
-			p.code = p.code*10 + int(b-'0')
-			p.digits++
-		case b == ';' && p.digits > 0 && (p.code == 10 || p.code == 11 || p.code == 12):
-			p.state = 4
-		default:
-			p.flushRaw()
-		}
-	case 4:
-		p.raw = append(p.raw, b)
-		if b == '^' {
-			p.state = 5
-		}
-	case 5:
-		p.raw = append(p.raw, b)
-		if b == 'G' {
-			p.reset()
-			return
-		}
-		p.state = 4
-	default:
-		p.flushRaw()
-	}
-}
-
-func (p *oscEchoParser) DrainPassthrough() []byte {
-	if len(p.passthrough) == 0 {
-		return nil
-	}
-	out := append([]byte(nil), p.passthrough...)
-	p.passthrough = p.passthrough[:0]
-	return out
 }
 
 func (s *localSession) Run() {

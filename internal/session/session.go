@@ -30,7 +30,6 @@ import (
 	"pkt.systems/lingon/internal/netgate"
 	"pkt.systems/lingon/internal/protocol"
 	"pkt.systems/lingon/internal/protocolpb"
-	"pkt.systems/lingon/internal/pty"
 	"pkt.systems/lingon/internal/publisher"
 	"pkt.systems/lingon/internal/relayclient"
 	"pkt.systems/lingon/internal/relaywire"
@@ -98,6 +97,8 @@ type Options struct {
 	DesktopNotifier             desktopnotify.Notifier
 	// ClipboardReader overrides image capture for remote tabs; local input stays raw.
 	ClipboardReader clipboard.Reader
+	// ClipboardMode selects the X11 clipboard for local PTY applications.
+	ClipboardMode clipboard.EndpointMode
 	// AllowRemoteResize permits relay- or attach-driven resize frames to resize
 	// the underlying local PTY. This must remain false for normal host sessions
 	// and only be enabled for headless Lingon-owned PTYs.
@@ -1582,7 +1583,7 @@ func (r *Runner) stdout() *os.File {
 }
 
 func (r *Runner) remoteStdout(stdout *os.File) io.Writer {
-	return terminal.NewLockedWriter(stdout, &r.stdoutMu)
+	return terminal.NewLockedWriter(r.runCtx, stdout, &r.stdoutMu)
 }
 
 func termSize(file *os.File) (int, int) {
@@ -1639,7 +1640,7 @@ func writeAll(ctx context.Context, w io.Writer, data []byte, clk clock.Clock) er
 		if err != nil {
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
 				if conn, ok := w.(syscall.Conn); ok {
-					if err := pty.WaitWritable(ctx, conn); err != nil {
+					if err := terminal.WaitWritable(ctx, conn); err != nil {
 						return err
 					}
 					continue
@@ -2143,6 +2144,7 @@ func (r *Runner) addLocalSession(ctx context.Context, id, name string, respawn, 
 		DefaultFg:         r.outerDefaultFg,
 		DefaultBg:         r.outerDefaultBg,
 		DefaultCursor:     r.outerDefaultCursor,
+		ClipboardMode:     r.opts.ClipboardMode,
 		AllowRemoteResize: r.opts.AllowRemoteResize,
 	})
 	session.SetLastActive(r.clock.Now())

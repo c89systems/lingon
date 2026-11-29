@@ -10,33 +10,39 @@ import (
 type WallOptions struct {
 	Endpoint    string
 	AccessToken string
-	Message     string
-	TLSDir      string
-	Insecure    bool
+	// Message is the text to broadcast. The relay strips terminal escapes and
+	// normalizes whitespace.
+	Message  string
+	TLSDir   string
+	Insecure bool
 }
 
-// WallResponse captures relay wall dispatch status.
+// WallResponse reports relay dispatch status and the number of live sessions
+// reached by the broadcast. A successful result may have zero live sessions.
 type WallResponse = relayclient.WallResponse
 
-// WallInactivityOptions contains inputs for toggling inactivity wall notifications.
+// WallInactivityOptions selects a session and its desired inactivity setting.
 type WallInactivityOptions struct {
 	Endpoint    string
 	AccessToken string
 	SessionID   string
-	Enabled     bool
-	TLSDir      string
-	Insecure    bool
+	// Enabled explicitly arms or disarms inactivity monitoring.
+	Enabled  bool
+	TLSDir   string
+	Insecure bool
 }
 
-// WallInactivityResponse captures inactivity wall toggle status.
+// WallInactivityResponse reports the resulting setting and, when enabled, the
+// configured inactivity duration.
 type WallInactivityResponse = relayclient.WallInactivityResponse
 
-// Wall sends a wall message to sessions owned by the authenticated user.
+// Wall records a wall event for the authenticated user's backlog and
+// broadcasts it to the user's active sessions.
 func Wall(ctx context.Context, opts WallOptions) (WallResponse, error) {
 	return relayclient.SendWall(ctx, opts.Endpoint, opts.AccessToken, opts.Message, opts.TLSDir, opts.Insecure)
 }
 
-// WallInactivity toggles inactivity wall monitoring for one session.
+// WallInactivity sets inactivity wall monitoring for one owned session.
 func WallInactivity(ctx context.Context, opts WallInactivityOptions) (WallInactivityResponse, error) {
 	return relayclient.SetWallInactivity(
 		ctx,

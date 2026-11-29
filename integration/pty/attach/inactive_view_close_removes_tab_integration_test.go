@@ -70,6 +70,7 @@ func TestAttachRemovesTabAfterInactiveViewTimeoutAndHostExit(t *testing.T) {
 	waitScreen(host, func(screen ptytest.Screen) bool { return screen.Contains("PROMPT>") })
 	host.Send("\x0cc")
 	secondID := awaitID(published, "")
+	waitForSessionsWithTimeout(t, h.Clock(), h.Endpoint(), h.AccessToken(), []string{"host-1", secondID}, 8*time.Second)
 	labelMap := sessionLabelMap(t, h.Endpoint(), h.AccessToken())
 	primaryLabel, secondLabel := labelMap["host-1"], labelMap[secondID]
 	if primaryLabel == "" || secondLabel == "" {

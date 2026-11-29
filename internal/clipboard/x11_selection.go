@@ -39,7 +39,7 @@ type selectionPacket struct {
 // Only the owner loop mutates transfers or writes requests. A bounded reader
 // channel lets that loop expire idle transfers even when the X server is quiet.
 // Closing the connection and joining the reader keeps shutdown self-contained.
-func (c *xconn) serveSelection(img Image) {
+func (c *xconn) serveSelection(img selectionImage) {
 	packets := make(chan selectionPacket, 1)
 	stop, readDone := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -136,14 +136,14 @@ func (c *xconn) serveSelection(img Image) {
 		delete(transfers, key)
 		var value []byte
 		format, typ := byte(8), e.Target
-		switch e.Target {
-		case c.atoms["TARGETS"]:
-			value = x11.AtomList(c.atoms["TARGETS"], c.atoms[img.MIME])
+		if e.Target == c.atoms["TARGETS"] {
+			value = x11.AtomList(img.targets(c.atoms)...)
 			format, typ = 32, x11.AtomATOM
-		case c.atoms[img.MIME]:
-			value = img.Data
-		default:
-			prop = 0
+		} else {
+			value = img.dataFor(e.Target, c.atoms)
+			if len(value) == 0 {
+				prop = 0
+			}
 		}
 		if prop != 0 && len(value) > chunkSize {
 			if len(transfers) >= 8 {

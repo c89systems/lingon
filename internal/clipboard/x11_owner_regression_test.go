@@ -29,7 +29,7 @@ func newSelectionFixture(t *testing.T, large bool) *selectionFixture {
 	c := &xconn{net: owner, r: bufio.NewReader(owner), maxRequest: 4 * ChunkBytes, clock: f.clock,
 		atoms: map[string]uint32{"CLIPBOARD": 100, "TARGETS": 101, "image/png": 102, "INCR": 104}}
 	done := make(chan struct{})
-	go func() { defer close(done); c.serveSelection(f.image) }()
+	go func() { defer close(done); c.serveSelection(selectionImage{Image: f.image}) }()
 	t.Cleanup(func() { _ = peer.Close(); _ = owner.Close(); <-done })
 	return f
 }

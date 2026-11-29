@@ -17,27 +17,42 @@ import (
 	"pkt.systems/pslog"
 )
 
-// AttachOptions configures an attach client session.
+// AttachOptions configures the transport, initial session and terminal UI for Attach.
 type AttachOptions struct {
-	Endpoint          string
-	SessionID         string
-	UnixSocket        string
+	// Endpoint is the relay base URL, including any base path. Use
+	// "local://headless" with HeadlessConfigDir. It is optional with UnixSocket.
+	Endpoint string
+	// SessionID selects the initial session. Leave it empty to use the first
+	// available session in multi-session mode.
+	SessionID string
+	// UnixSocket connects directly to one local headless session.
+	UnixSocket string
+	// HeadlessConfigDir selects the config root containing local headless
+	// sessions and enables multi-session attach over their Unix sockets.
 	HeadlessConfigDir string
-	AccessToken       string
-	ShareToken        string
-	RequestControl    bool
+	// AccessToken authenticates an account connection.
+	AccessToken string
+	// ShareToken opens one shared session using the bare relay token.
+	ShareToken string
+	// RequestControl asks to take control on connect, subject to authorization.
+	RequestControl bool
 	// Cols and Rows request a local and remote viewport; zero dimensions use the
 	// current local size. With Restore, geometry initializes the selected remote
 	// session first, then ordinary per-session restoration takes over.
 	Cols, Rows int
 	// Restore matches the selected session's viewport on entry/tab switching.
 	// Manual window resizing updates only that remote session.
-	Restore                     bool
-	HostnameOnly                bool
-	Theme                       string
+	Restore bool
+	// HostnameOnly shortens reconnect banners to show the hostname.
+	HostnameOnly bool
+	// Theme selects the TUI palette by name. See ThemeNames.
+	Theme string
+	// DisableDesktopNotifications suppresses desktop inactivity alerts.
 	DisableDesktopNotifications bool
-	DesktopNotifier             desktopnotify.Notifier
-	// AuthFile is the path to the auth state file used for refresh.
+	// DesktopNotifier overrides best-effort desktop inactivity notifications.
+	DesktopNotifier desktopnotify.Notifier
+	// AuthFile supplies and refreshes credentials for account-based relay
+	// attach. It is optional when an AccessToken is supplied.
 	AuthFile string
 	TLSDir   string
 	Insecure bool
@@ -45,7 +60,9 @@ type AttachOptions struct {
 	Trace    *trace.Writer
 }
 
-// Attach connects to a relay session and renders output locally.
+// Attach runs a client on the process's stdin and stdout until it exits.
+// It uses HeadlessConfigDir, UnixSocket, or ShareToken in that order when set.
+// Otherwise it connects to the relay with account credentials.
 func Attach(ctx context.Context, opts AttachOptions) error {
 	if opts.HeadlessConfigDir != "" {
 		events, stopWatcher, err := headless.StartStateWatcher(ctx, opts.HeadlessConfigDir)
@@ -135,7 +152,9 @@ func Attach(ctx context.Context, opts AttachOptions) error {
 // Session represents a relay session summary.
 type Session = relay.Session
 
-// ListSessions returns the sessions visible to an authenticated user.
+// ListSessions returns the account's active relay sessions, ordered by display
+// name (or ID when unnamed), with IDs breaking ties. It uses the supplied
+// access token without refreshing it.
 func ListSessions(ctx context.Context, endpoint, accessToken string) ([]Session, error) {
 	return ListSessionsWithTLSDir(ctx, endpoint, accessToken, "")
 }

@@ -103,6 +103,7 @@ func runConfigEnv(args []string) int {
 
 	var buf bytes.Buffer
 	writeEnv(&buf, "ENDPOINT", endpoint)
+	writeEnv(&buf, "DEVICE_ENDPOINT", emulatorRelayEndpoint(endpoint))
 	writeEnv(&buf, "PORT", port)
 	writeEnv(&buf, "USERNAME", userField(cfg.Users, 0, func(u harnessUser) string { return u.Username }))
 	writeEnv(&buf, "PASSWORD", userField(cfg.Users, 0, func(u harnessUser) string { return u.Password }))
@@ -321,6 +322,11 @@ func splitEndpoint(endpoint string) (string, string, error) {
 		return "", "", fmt.Errorf("endpoint missing port")
 	}
 	return endpoint, port, nil
+}
+
+// The owned emulator reaches the harness's host loopback through its gateway.
+func emulatorRelayEndpoint(endpoint string) string {
+	return strings.Replace(endpoint, "://127.0.0.1:", "://10.0.2.2:", 1)
 }
 
 func writeEnv(w io.Writer, key, value string) {

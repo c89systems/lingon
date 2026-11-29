@@ -10,7 +10,8 @@ type User struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// Session represents a terminal session (future multi-session support).
+// Session summarizes a relay session. ID is its stable identifier and Name is
+// its optional, mutable display label. Headless identifies a detached PTY host.
 type Session struct {
 	ID           string    `json:"id"`
 	Username     string    `json:"username"`

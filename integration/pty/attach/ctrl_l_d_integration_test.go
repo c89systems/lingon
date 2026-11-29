@@ -33,9 +33,7 @@ func TestMultiAttachCtrlLDSendsEOFAndCtrlDDetachesRelay(t *testing.T) {
 		DisableRaw: true,
 	})
 	t.Cleanup(host.Cancel)
-	waitUntil(t, h.Clock(), 8*time.Second, func() bool {
-		return h.HasHost("ctrl-d-relay")
-	})
+	waitForSessionsWithTimeout(t, h.Clock(), h.Endpoint(), h.AccessToken(), []string{"ctrl-d-relay"}, 8*time.Second)
 
 	attachA := h.StartMultiAttach(ptytest.MultiAttachOptions{
 		SessionID: "ctrl-d-relay",

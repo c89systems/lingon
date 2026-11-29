@@ -53,6 +53,11 @@ import systems.pkt.lingon.data.relay.RelayWebSocketClient
 import systems.pkt.lingon.data.certs.CertificateStore
 import systems.pkt.lingon.notifications.MonotonicWallDeliveryCoordinator
 import systems.pkt.lingon.protocol.Diff
+import systems.pkt.lingon.protocol.Clipboard
+import systems.pkt.lingon.protocol.Control
+import systems.pkt.lingon.data.relay.ClipboardImage
+import systems.pkt.lingon.data.relay.ClipboardImageTransfer
+import kotlinx.coroutines.test.TestScope
 import systems.pkt.lingon.protocol.Frame
 import systems.pkt.lingon.protocol.CommandKind
 import systems.pkt.lingon.protocol.Scrollback
@@ -74,6 +79,217 @@ import systems.pkt.lingon.work.WallWorkScheduler
 class AppViewModelTest {
     @get:Rule
     val mainDispatcherRule = MainDispatcherRule()
+
+    private fun TestScope.imageFixture(): Pair<AppViewModel, FakeWsClient> {
+        val sessions = listOf(RelaySession(id = "image", name = "Image", status = "active"), RelaySession(id = "other", name = "Other", status = "active"))
+        val socket = FakeWsClient { options, listener, ws ->
+            listener.onOpen(ws)
+            listener.onFrame(ws, welcomeFrame())
+            listener.onFrame(ws, snapshotFrame(7, options.sessionId ?: "image"))
+        }
+        val model = AppViewModel(FakeRepository(sessions = sessions, failListSessions = false), socket, ioDispatcher = StandardTestDispatcher(testScheduler))
+        runCurrent()
+        setUiStateForTest(model, model.state.value.copy(loggedIn = true, sessions = sessions, activeSessionId = "image", endpoint = "https://localhost:12843/v1"))
+        model.selectSession("image")
+        runCurrent()
+        socket.fireConnect()
+        runCurrent()
+        assertEquals(ConnectionState.Connected, model.state.value.connectionState)
+        return model to socket
+    }
+
+    @Test
+    fun selectedImageUsesClipboardProtocolWithoutTypingIntoTerminal() = runTest {
+        val (model, socket) = imageFixture()
+        val data = ByteArray(ClipboardImageTransfer.WindowBytes + 3) { (it % 251).toByte() }
+        socket.onClipboard = { _, chunk ->
+            if (!chunk.cancel && (chunk.offset + chunk.data.size() == chunk.total || (chunk.offset + chunk.data.size()) % ClipboardImageTransfer.WindowBytes == 0)) {
+                socket.fireFrame(Frame.newBuilder().setSeq(9999).setClipboard(Clipboard.newBuilder().setTransferId(chunk.transferId)
+                    .setOffset(chunk.offset + chunk.data.size()).setCompleted(chunk.offset + chunk.data.size() == chunk.total)).build())
+            }
+            true
+        }
+        assertTrue(model.beginImagePick())
+        assertTrue(model.state.value.imagePickerOpen)
+        model.finishImagePick { ClipboardImage("image/png", data) }
+        runCurrent()
+        assertFalse(model.state.value.imagePickerOpen)
+        assertFalse(model.state.value.imageUploadInProgress)
+        assertEquals("Image pasted", model.state.value.bannerStatus?.message)
+        assertEquals(1, model.state.value.localInputNonce)
+        assertTrue(socket.sentInputs.isEmpty())
+        assertEquals(7L, model.state.value.lastFrameSeq)
+        val chunks = socket.sentClipboard.map { it.second }.filterNot { it.cancel }
+        assertArrayEquals(data, chunks.flatMap { it.data.toByteArray().toList() }.toByteArray())
+        assertTrue(socket.sentClipboard.last().second.cancel)
+    }
+
+    @Test
+    fun cancelledPickerAndChangedTargetNeverUploadOrReadTheImage() = runTest {
+        val (model, socket) = imageFixture()
+        assertTrue(model.beginImagePick())
+        model.finishImagePick(null)
+        runCurrent()
+        assertFalse(model.state.value.imagePickerOpen)
+        assertTrue(socket.sentClipboard.isEmpty())
+        assertTrue(model.beginImagePick())
+        model.selectSession("other")
+        runCurrent()
+        socket.fireConnect()
+        runCurrent()
+        var read = false
+        model.finishImagePick { read = true; ClipboardImage("image/png", byteArrayOf(1)) }
+        runCurrent()
+        assertFalse(read)
+        assertTrue(socket.sentClipboard.isEmpty())
+        assertEquals("other", model.state.value.activeSessionId)
+    }
+
+    @Test
+    fun controlLossAndDisconnectCancelOnlyTheOriginalImageSocket() = runTest {
+        for (disconnect in listOf(false, true)) {
+            val (model, socket) = imageFixture()
+            assertTrue(model.beginImagePick())
+            model.finishImagePick { ClipboardImage("image/jpeg", ByteArray(2 * ClipboardImageTransfer.WindowBytes)) }
+            runCurrent()
+            assertTrue(model.state.value.imageUploadInProgress)
+            assertEquals(16, socket.sentClipboard.size)
+            val original = socket.fakeSocket
+            val id = socket.sentClipboard.first().second.transferId
+            if (disconnect) socket.fireFailure(503)
+            else {
+                socket.fireFrame(Frame.newBuilder().setControl(Control.newBuilder().setHolderClientId(socket.lastConnectOptions!!.clientId)).build())
+                runCurrent()
+                socket.fireFrame(Frame.newBuilder().setControl(Control.newBuilder().setHolderClientId("another-client")).build())
+            }
+            runCurrent()
+            assertFalse(model.state.value.imageUploadInProgress)
+            assertEquals(17, socket.sentClipboard.size)
+            assertTrue(socket.sentClipboard.last().first === original)
+            assertEquals(id, socket.sentClipboard.last().second.transferId)
+            assertTrue(socket.sentClipboard.last().second.cancel)
+            model.selectSession("other")
+            runCurrent()
+            socket.fireConnect()
+            runCurrent()
+            socket.fireFrame(Frame.newBuilder().setClipboard(Clipboard.newBuilder().setTransferId(id).setCompleted(true)).build())
+            runCurrent()
+            assertEquals(17, socket.sentClipboard.size)
+            assertEquals("other", model.state.value.activeSessionId)
+        }
+    }
+
+    @Test
+    fun imagePickerRespectsUnlockAndViewOnlyPermissions() = runTest {
+        val (model, socket) = imageFixture()
+        setUiStateForTest(model, model.state.value.copy(requiresAppUnlock = true))
+        assertFalse(model.beginImagePick())
+        setUiStateForTest(model, model.state.value.copy(requiresAppUnlock = false, shareToken = "readonly", shareCanControl = false))
+        assertFalse(model.beginImagePick())
+        assertTrue(socket.sentClipboard.isEmpty())
+    }
+
+    @Test
+    fun controlHandoffDuringImageLoadingCancelsPendingPaste() = runTest {
+        for (slowProvider in listOf(false, true)) {
+            val (model, socket) = imageFixture()
+            val releaseRead = kotlinx.coroutines.CompletableDeferred<Unit>()
+            try {
+                socket.fireFrame(Frame.newBuilder().setControl(Control.newBuilder()
+                    .setHolderClientId(socket.lastConnectOptions!!.clientId)).build())
+                runCurrent()
+                assertTrue(model.state.value.hasControl)
+                val reading = kotlinx.coroutines.CompletableDeferred<Unit>()
+                assertTrue(model.beginImagePick())
+                model.finishImagePick {
+                    reading.complete(Unit)
+                    if (slowProvider) {
+                        // A content provider may not return from its read until
+                        // after cancellation; releasing it must not revive paste.
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { releaseRead.await() }
+                    } else {
+                        releaseRead.await()
+                    }
+                    ClipboardImage("image/png", byteArrayOf(1))
+                }
+                runCurrent()
+                assertTrue(reading.isCompleted)
+                assertTrue(model.state.value.imageUploadInProgress)
+                assertTrue(socket.sentClipboard.isEmpty())
+                socket.fireFrame(Frame.newBuilder().setControl(Control.newBuilder().setHolderClientId("another-client")).build())
+                runCurrent()
+                assertFalse(model.state.value.hasControl)
+                assertTrue(model.state.value.canSendInput)
+                releaseRead.complete(Unit)
+                runCurrent()
+                assertTrue("handoff while loading sent a clipboard frame", socket.sentClipboard.isEmpty())
+                assertTrue(socket.sentInputs.isEmpty())
+                assertFalse(model.state.value.imageUploadInProgress)
+                assertEquals(0L, model.state.value.localInputNonce)
+                assertEquals("Image paste cancelled: control changed", model.state.value.bannerStatus?.message)
+
+                // Cancellation affects only the old operation. A new user action
+                // may still claim control, as ordinary terminal input does.
+                socket.onClipboard = { _, chunk ->
+                    if (!chunk.cancel) socket.fireFrame(Frame.newBuilder().setClipboard(Clipboard.newBuilder()
+                        .setTransferId(chunk.transferId).setCompleted(true)).build())
+                    true
+                }
+                assertTrue(model.beginImagePick())
+                model.finishImagePick { ClipboardImage("image/png", byteArrayOf(2)) }
+                runCurrent()
+                assertEquals("Image pasted", model.state.value.bannerStatus?.message)
+                assertEquals(1, socket.sentClipboard.count { !it.second.cancel })
+            } finally {
+                releaseRead.complete(Unit)
+                invokeOnClearedForTest(model)
+            }
+        }
+    }
+
+    @Test
+    fun cancellingBeforeImageLoadingStartsClearsBusyState() = runTest {
+        val (model, socket) = imageFixture()
+        assertTrue(model.beginImagePick())
+        var loaded = false
+        model.finishImagePick { loaded = true; ClipboardImage("image/png", byteArrayOf(1)) }
+        model.selectSession("other")
+        runCurrent()
+        assertFalse(loaded)
+        assertFalse(model.state.value.imageUploadInProgress)
+        assertTrue(socket.sentClipboard.isEmpty())
+    }
+
+    @Test
+    fun imageReadFailureClearsBusyStateAndAllowsAnotherPick() = runTest {
+        val (model, socket) = imageFixture()
+        assertTrue(model.beginImagePick())
+        model.finishImagePick { throw java.io.IOException("Select a PNG or JPEG image") }
+        runCurrent()
+        assertFalse(model.state.value.imageUploadInProgress)
+        assertEquals("Image paste: Select a PNG or JPEG image", model.state.value.bannerStatus?.message)
+        assertTrue(socket.sentClipboard.isEmpty())
+        assertTrue(model.beginImagePick())
+        model.finishImagePick(null)
+    }
+
+    @Test
+    fun returningToOriginalTabDoesNotReviveAnObsoletePicker() = runTest {
+        val (model, socket) = imageFixture()
+        assertTrue(model.beginImagePick())
+        model.selectSession("other")
+        runCurrent()
+        model.selectSession("image")
+        runCurrent()
+        socket.fireConnect()
+        runCurrent()
+        var loaded = false
+        model.finishImagePick { loaded = true; ClipboardImage("image/png", byteArrayOf(1)) }
+        runCurrent()
+        assertFalse(loaded)
+        assertFalse(model.state.value.imageUploadInProgress)
+        assertTrue(socket.sentClipboard.isEmpty())
+    }
 
     @Test
     fun closedSessionIDStartsWithFreshTerminalAndReplayCursorWhenReused() = runTest {
@@ -3291,6 +3507,14 @@ private class FakeWsClient(
 
     fun fireFrame(frame: Frame) {
         lastListener?.onFrame(fakeSocket, frame)
+    }
+
+    val sentClipboard = mutableListOf<Pair<WebSocket, Clipboard>>()
+    var onClipboard: ((WebSocket, Clipboard) -> Boolean)? = null
+
+    override fun sendClipboard(webSocket: WebSocket, clipboard: Clipboard): Boolean {
+        sentClipboard.add(webSocket to clipboard)
+        return onClipboard?.invoke(webSocket, clipboard) ?: true
     }
 
     fun fireFailure(responseCode: Int) {

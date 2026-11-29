@@ -112,8 +112,8 @@ func TestRestoreRequestDeduplicationAndWarning(t *testing.T) {
 	defer stop()
 	c.ensureCompositor()
 	snap := mvu.BlankSnapshot(100, 30)
-	c.restoreTerminalLocked(snap)
-	c.restoreTerminalLocked(snap)
+	c.restoreTerminalLocked(t.Context(), snap)
+	c.restoreTerminalLocked(t.Context(), snap)
 	if output.String() != "\x1b[8;30;100t" {
 		t.Fatalf("requests %q", output.String())
 	}
@@ -126,10 +126,10 @@ func TestRestoreRequestDeduplicationAndWarning(t *testing.T) {
 		t.Fatalf("warning %q", msg)
 	}
 	cols, rows = 100, 30
-	c.restoreTerminalLocked(snap)
+	c.restoreTerminalLocked(t.Context(), snap)
 	output.Reset()
 	cols = 90
-	c.restoreTerminalLocked(snap)
+	c.restoreTerminalLocked(t.Context(), snap)
 	if output.Len() != 0 {
 		t.Fatal("rendering fought manual resize")
 	}
@@ -148,7 +148,7 @@ func TestRestoreHiddenAndConfirmedRequestsDoNotWarn(t *testing.T) {
 		c := &Client{Clock: clk, Stdout: &output, WindowRestore: terminal.NewWindowRestore(true), TermSize: func() (int, int) { return cols, rows }}
 		stop := c.startEffects(context.Background())
 		c.ensureCompositor()
-		c.restoreTerminalLocked(mvu.BlankSnapshot(100, 30))
+		c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 30))
 		if hidden {
 			c.SetStdout(io.Discard)
 		} else {
@@ -169,19 +169,19 @@ func TestRestoreWindowRequestRunsOnlyOnEntryAndActivation(t *testing.T) {
 	c := &Client{Clock: clk, Stdout: &output, WindowRestore: terminal.NewWindowRestore(true), TermSize: func() (int, int) { return cols, rows }}
 	stop := c.startEffects(t.Context())
 	defer stop()
-	c.restoreTerminalLocked(mvu.BlankSnapshot(100, 30))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 30))
 	cols, rows = 100, 30
 	if err := c.processTerminalResize(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 	output.Reset()
-	c.restoreTerminalLocked(mvu.BlankSnapshot(120, 35))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(120, 35))
 	if output.Len() != 0 {
 		t.Fatal("ordinary remote frames reissued a window resize")
 	}
 	c.SetStdout(io.Discard)
 	c.SetStdout(&output)
-	c.restoreTerminalLocked(mvu.BlankSnapshot(120, 35))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(120, 35))
 	if got := output.String(); got != "\x1b[8;35;120t" {
 		t.Fatalf("activation failed to restore size: %q", got)
 	}
@@ -197,11 +197,11 @@ func TestRestoreWindowRequestRunsOnlyOnEntryAndActivation(t *testing.T) {
 	if c.restoreManual.Pending() != (terminal.WindowSize{Cols: 90, Rows: 25}) {
 		t.Fatal("pending manual size lost before acknowledgement")
 	}
-	c.restoreTerminalLocked(mvu.BlankSnapshot(120, 35))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(120, 35))
 	if c.restoreManual.Pending() == (terminal.WindowSize{}) {
 		t.Fatal("stale snapshot acknowledged the manual size")
 	}
-	c.restoreTerminalLocked(mvu.BlankSnapshot(90, 25))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(90, 25))
 	if c.restoreManual.Pending() != (terminal.WindowSize{}) {
 		t.Fatal("remote acknowledgement did not clear pending size")
 	}
@@ -214,7 +214,7 @@ func TestRestoreManualResizeDoesNotRememberRejectedViewOnlySize(t *testing.T) {
 	c := &Client{Clock: clk, Stdout: &output, WindowRestore: terminal.NewWindowRestore(true), viewOnly: true, TermSize: func() (int, int) { return cols, rows }}
 	stop := c.startEffects(t.Context())
 	defer stop()
-	c.restoreTerminalLocked(mvu.BlankSnapshot(100, 30))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 30))
 	cols, rows = 90, 25
 	if err := c.processTerminalResize(t.Context(), false); err != nil {
 		t.Fatal(err)
@@ -225,7 +225,7 @@ func TestRestoreManualResizeDoesNotRememberRejectedViewOnlySize(t *testing.T) {
 	c.SetStdout(io.Discard)
 	c.SetStdout(&output)
 	output.Reset()
-	c.restoreTerminalLocked(mvu.BlankSnapshot(100, 30))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 30))
 	if output.String() != "\x1b[8;30;100t" {
 		t.Fatal("read-only resize replaced the actual remote size")
 	}
@@ -238,7 +238,7 @@ func TestRestoreClearsPendingManualSizeAfterControlIsDenied(t *testing.T) {
 	c := &Client{Clock: clk, Stdout: &output, WindowRestore: terminal.NewWindowRestore(true), TermSize: func() (int, int) { return cols, rows }}
 	stop := c.startEffects(t.Context())
 	defer stop()
-	c.restoreTerminalLocked(mvu.BlankSnapshot(100, 30))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 30))
 	cols, rows = 90, 25
 	if err := c.processTerminalResize(t.Context(), false); err == nil {
 		t.Fatal("expected pending disconnected delivery")
@@ -246,11 +246,11 @@ func TestRestoreClearsPendingManualSizeAfterControlIsDenied(t *testing.T) {
 	// A server can reject the resize after it was queued. Its real snapshot
 	// must remain authoritative when this tab is selected again.
 	c.setViewOnly("control not permitted")
-	c.restoreTerminalLocked(mvu.BlankSnapshot(100, 30))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 30))
 	c.SetStdout(io.Discard)
 	c.SetStdout(&output)
 	output.Reset()
-	c.restoreTerminalLocked(mvu.BlankSnapshot(100, 30))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 30))
 	if output.String() != "\x1b[8;30;100t" {
 		t.Fatalf("rejected size displaced actual remote size: %q", output.String())
 	}

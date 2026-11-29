@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// State holds persisted authentication tokens.
+// State holds credentials and expiration times for one relay endpoint.
 type State struct {
 	Endpoint         string    `json:"endpoint"`
 	AccessToken      string    `json:"access_token"`
@@ -68,7 +68,8 @@ func NormalizeEndpoint(endpoint string) (string, error) {
 	return strings.TrimRight(parsed.String(), "/"), nil
 }
 
-// AccessValidAt reports whether the access token is still valid at the given time.
+// AccessValidAt reports whether a stored access token is present and expires
+// after t. It does not contact the relay to check for revocation.
 func (s State) AccessValidAt(t time.Time) bool {
 	if s.AccessToken == "" {
 		return false
@@ -79,7 +80,8 @@ func (s State) AccessValidAt(t time.Time) bool {
 	return t.Before(s.AccessExpiresAt)
 }
 
-// RefreshValidAt reports whether the refresh token is still valid at the given time.
+// RefreshValidAt reports whether a stored refresh token is present and expires
+// after t. It does not contact the relay to check for revocation.
 func (s State) RefreshValidAt(t time.Time) bool {
 	if s.RefreshToken == "" {
 		return false

@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Lingon</string>
+    <string name="terminal_share_selection">Share</string>
 </resources>

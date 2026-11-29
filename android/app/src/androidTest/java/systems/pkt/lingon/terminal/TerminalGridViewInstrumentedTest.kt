@@ -18,6 +18,80 @@ import systems.pkt.lingon.DefaultTerminalZoom
 @RunWith(AndroidJUnit4::class)
 class TerminalGridViewInstrumentedTest {
     @Test
+    fun unicodeGlyphInkFitsTheHostCells() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val failures = mutableListOf<String>()
+            for ((text, span) in listOf("ⓘ" to 1, "☺" to 1, "☺️" to 1, "🙂" to 2, "❤️" to 2, "👩‍💻" to 2)) {
+                val snapshot = TerminalSnapshot.fromProto(systems.pkt.lingon.protocol.Snapshot.newBuilder()
+                    .setCols(span).setRows(1)
+                    .addAllRunes(listOf(text.codePointAt(0)) + List(span - 1) { 0 })
+                    .addAllGraphemes(listOf(text) + List(span - 1) { "" }).build())
+                val view = TerminalGridView(instrumentation.targetContext).apply {
+                    measure(exactlyMeasureSpec(320), exactlyMeasureSpec(140))
+                    layout(0, 0, 320, 140)
+                    update(snapshot = snapshot, fontSizeSp = 32, minFontSizeSp = 8,
+                        palette = TerminalPalette(defaultFg = Color.White, defaultBg = Color.Black),
+                        frameSeq = 1, hostCols = span, hostRows = 1, fitToViewWidth = false,
+                        zoomFactor = DefaultTerminalZoom, panResetNonce = 0, scrollbackOffsetRows = 0,
+                        imeVisible = false, isLoading = false)
+                }
+                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                try {
+                    view.draw(Canvas(bitmap))
+                    val right = kotlin.math.ceil(view.getScaledCellWidthForTesting() * span).toInt()
+                    val bottom = kotlin.math.ceil(view.getScaledCellHeightForTesting()).toInt()
+                    var ink = 0
+                    var overflow = 0
+                    for (y in 0 until view.height) for (x in 0 until view.width) {
+                        if (bitmap.getPixel(x, y) == android.graphics.Color.BLACK) continue
+                        if (x < right && y < bottom) ink++ else overflow++
+                    }
+                    if (ink <= 20 || overflow != 0) {
+                        failures.add("$text in $span cells has $ink visible pixels and $overflow overflowing pixels")
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+            assertTrue(failures.joinToString("\n"), failures.isEmpty())
+        }
+    }
+
+    @Test
+    fun wideEmojiRemainsVisibleWhenItsLeadingCellIsPannedOffscreen() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val snapshot = terminalSnapshot(listOf(" \u0000"), 40)
+            snapshot.runes[0] = 0x1f642
+            val view = TerminalGridView(instrumentation.targetContext).apply {
+                measure(exactlyMeasureSpec(240), exactlyMeasureSpec(140))
+                layout(0, 0, 240, 140)
+                update(snapshot = snapshot, fontSizeSp = 32, minFontSizeSp = 8,
+                    palette = TerminalPalette(defaultFg = Color.White, defaultBg = Color.Black),
+                    frameSeq = 1, hostCols = snapshot.cols, hostRows = 1, fitToViewWidth = false,
+                    zoomFactor = DefaultTerminalZoom, panResetNonce = 0, scrollbackOffsetRows = 0,
+                    imeVisible = false, isLoading = false)
+            }
+            val offset = kotlin.math.ceil(view.getScaledCellWidthForTesting())
+            view.restoreViewportState(view.captureViewportState().copy(
+                cameraOffsetXPx = offset, preferredCameraOffsetXPx = offset, mode = TerminalViewportMode.Manual,
+            ))
+            val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            try {
+                view.draw(Canvas(bitmap))
+                assertEquals(offset, view.getCameraOffsetXForTesting())
+                val ink = (0 until bitmap.height).sumOf { y ->
+                    (0 until offset.toInt()).count { x -> bitmap.getPixel(x, y) != android.graphics.Color.BLACK }
+                }
+                assertTrue("the visible half of 🙂 disappeared at the viewport edge", ink > 20)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    @Test
     fun wideRuneSelectionCopiesOriginalTextAndAnchorsContinuationTouches() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {

@@ -14,7 +14,7 @@ import (
 )
 
 func TestEmulatorReadinessRequiresUnlockedStorage(t *testing.T) {
-	for _, state := range []string{"ready", "booting", "locked", "adb-failed", "boot-completes", "unlocks"} {
+	for _, state := range []string{"ready", "wait-only", "booting", "locked", "adb-failed", "boot-completes", "unlocks"} {
 		t.Run(state, func(t *testing.T) {
 			dir := t.TempDir()
 			log := filepath.Join(dir, "adb.log")
@@ -56,10 +56,14 @@ esac
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "bash", "../../android/scripts/ensure-emu-keyboard.sh")
+			args := []string{"../../android/scripts/ensure-emu-keyboard.sh"}
+			if state == "wait-only" {
+				args = append(args, "--wait-only")
+			}
+			cmd := exec.CommandContext(ctx, "bash", args...)
 			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "ADB="+filepath.Join(dir, "adb"), "ADB_SERIAL=emulator-owned", "BOOT_TIMEOUT_SECS=5", "AUTO_PUSH_CA_PEM=0", "READINESS_LOG="+log, "READINESS_STATE="+state)
 			out, err := cmd.CombinedOutput()
-			ready := state == "ready" || state == "boot-completes" || state == "unlocks"
+			ready := state == "ready" || state == "wait-only" || state == "boot-completes" || state == "unlocks"
 			if ready && err != nil {
 				t.Fatalf("ready emulator rejected: %v\n%s", err, out)
 			}
@@ -72,6 +76,13 @@ esac
 			}
 			if !ready && strings.Contains(string(calls), " reverse ") {
 				t.Fatalf("configured an unready emulator:\n%s", calls)
+			}
+			if state == "wait-only" && (strings.Contains(string(calls), " reverse ") ||
+				strings.Contains(string(calls), "shell am broadcast ")) {
+				t.Fatalf("readiness-only check configured the emulator:\n%s", calls)
+			}
+			if state == "ready" && !strings.Contains(string(calls), " reverse ") {
+				t.Fatal("developer emulator lost its reverse mapping")
 			}
 			if ready && !strings.Contains(string(calls), "shell am get-started-user-state 0") {
 				t.Fatal("readiness never checked credential-encrypted storage")

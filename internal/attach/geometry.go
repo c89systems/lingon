@@ -99,7 +99,7 @@ func (c *Client) applyGeometry(ctx context.Context) error {
 	cols, rows := c.terminalSize()
 	if size.Cols > 0 && size.Rows > 0 && (cols != size.Cols || rows != size.Rows) {
 		if request {
-			if err := writeAll(c.clock(), c.stdoutWriter(), terminal.WindowResizeSequence(size)); err != nil {
+			if err := writeAll(ctx, c.clock(), c.stdoutWriter(), terminal.WindowResizeSequence(size)); err != nil {
 				c.renderMu.Unlock()
 				return err
 			}

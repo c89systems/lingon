@@ -151,3 +151,84 @@ func TestFolderNewLocalTabAndPopupInheritPTY(t *testing.T) {
 		})
 	}
 }
+
+func TestFolderCompletionNavigationPTY(t *testing.T) {
+	for _, mode := range []string{"host", "multi", "single"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			for _, name := range []string{"alpha/deep", "alpha/other", "alpine", "beta"} {
+				if err := os.MkdirAll(filepath.Join(base, name), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recorder := ptytest.NewWSRecorder()
+			h := ptytest.New(t, ptytest.WithWSRecorder(recorder))
+			host := h.StartHost(ptytest.HostOptions{SessionID: "folder-navigation", WorkingDirectory: base, Shell: folderShell(t), Cols: 220, Rows: 20})
+			t.Cleanup(host.Cancel)
+			waitSearchScreen(t, host, func(s ptytest.Screen) bool { return s.Contains("READY>") })
+			viewer := host
+			if mode != "host" {
+				waitRestoreHost(t, recorder, "folder-navigation")
+			}
+			if mode == "multi" {
+				viewer = h.StartMultiAttach(ptytest.MultiAttachOptions{SessionID: "folder-navigation", Cols: 220, Rows: 20})
+			} else if mode == "single" {
+				viewer = h.StartAttach(ptytest.AttachOptions{SessionID: "folder-navigation", RequestControl: true, Cols: 220, Rows: 20})
+			}
+			t.Cleanup(viewer.Cancel)
+			waitSearchScreen(t, viewer, func(s ptytest.Screen) bool { return s.Contains("READY>") })
+			field := func(typed, ghost string) {
+				t.Helper()
+				label := "working directory: "
+				waitSearchScreen(t, viewer, func(s ptytest.Screen) bool {
+					if strings.TrimSpace(s.Row(19)) != label+typed+ghost {
+						return false
+					}
+					snap := viewer.Snapshot()
+					entered := snap.Cells[19*220+len(label)].FG
+					last := snap.Cells[19*220+len(label+typed+ghost)-1].FG
+					return (ghost != "" && entered != last) || (ghost == "" && entered == last)
+				})
+			}
+			viewer.Send("\x0cf")
+			field(base+"/", "alpha/")
+			// Enter submits the prefill while its child remains only a ghost.
+			viewer.Send("\r\x0cf")
+			field(base+"/", "alpha/")
+			for _, name := range []string{"alpha", "alpine", "beta", "alpha"} {
+				viewer.Send("\t")
+				field(base+"/"+name+"/", "")
+			}
+			viewer.Send("\x1b[Z")
+			field(base+"/beta/", "")
+			viewer.Send("\x17al")
+			field(base+"/al", "pha/")
+			for _, name := range []string{"alpha", "alpine", "alpha"} {
+				viewer.Send("\t")
+				field(base+"/"+name+"/", "")
+			}
+			viewer.Send("\x06")
+			field(base+"/alpha/", "deep/")
+			for _, name := range []string{"deep", "other", "deep"} {
+				viewer.Send("\t")
+				field(base+"/alpha/"+name+"/", "")
+			}
+			viewer.Send("\x17" + strings.Repeat("\x7f", len("alpha/")))
+			field(base+"/", "alpha/")
+			viewer.Send("\x1b[C")
+			field(base+"/alpha/", "deep/")
+			viewer.Send("\x1b[D")
+			field(base+"/alpha/deep/", "")
+			viewer.Send("\x17\x17\x1bOC")
+			field(base+"/alpha/", "deep/")
+			viewer.Send("\x1bOD")
+			field(base+"/alpha/deep/", "")
+			viewer.Send("\rwhere-old\r")
+			waitSearchScreen(t, viewer, func(s ptytest.Screen) bool { return s.Contains("where-old:" + base) })
+			viewer.Send("\x0cf")
+			field(base+"/alpha/deep/", "")
+			viewer.Send("\x03cancel-fence\r")
+			waitSearchScreen(t, viewer, func(s ptytest.Screen) bool { return s.Contains("REPLY:cancel-fence") })
+		})
+	}
+}

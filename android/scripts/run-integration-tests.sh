@@ -288,12 +288,13 @@ resolve_avd_name() {
 start_emulator() {
   local avd_name="$1"
   local emu_port="$2"
+  local emulator_log="${LINGON_IT_CGROUP_PROFILE_DIR}/emulator.log"
   if [[ " ${EMULATOR_FLAGS} " != *" -no-window "* ]] && command -v xws >/dev/null 2>&1; then
     echo "Starting emulator ${avd_name} on port ${emu_port} via xws workspace ${EMULATOR_WORKSPACE}..."
-    xws -w "${EMULATOR_WORKSPACE}" -- "${EMULATOR_BIN}" -avd "${avd_name}" -port "${emu_port}" ${EMULATOR_FLAGS} -wipe-data -lowram -memory 1024 -cores 2 >/dev/null 2>&1 &
+    xws -w "${EMULATOR_WORKSPACE}" -- "${EMULATOR_BIN}" -avd "${avd_name}" -port "${emu_port}" ${EMULATOR_FLAGS} -wipe-data -lowram -memory 1024 -cores 2 >"${emulator_log}" 2>&1 &
   else
     echo "Starting emulator ${avd_name} on port ${emu_port}..."
-    "${EMULATOR_BIN}" -avd "${avd_name}" -port "${emu_port}" ${EMULATOR_FLAGS} -wipe-data -lowram -memory 1024 -cores 2 >/dev/null 2>&1 &
+    "${EMULATOR_BIN}" -avd "${avd_name}" -port "${emu_port}" ${EMULATOR_FLAGS} -wipe-data -lowram -memory 1024 -cores 2 >"${emulator_log}" 2>&1 &
   fi
   EMULATOR_PID=$!
 }
@@ -556,7 +557,7 @@ start_harness() {
   local session_count="$1"
   CONFIG_PATH="$(mktemp)"
   echo "Starting harness (sessions=${session_count})..."
-  "${HARNESS_BIN}" -config "${CONFIG_PATH}" -sessions "${session_count}" "${HARNESS_ARGS[@]}" >"${HARNESS_LOG}" 2>&1 &
+  env -u DISPLAY -u XAUTHORITY LINGON_ANDROID_IMAGE_PROBE=1 "${HARNESS_BIN}" -config "${CONFIG_PATH}" -sessions "${session_count}" "${HARNESS_ARGS[@]}" >"${HARNESS_LOG}" 2>&1 &
   HARNESS_PID=$!
   for _ in {1..200}; do
     if [[ -s "${CONFIG_PATH}" ]]; then
@@ -577,7 +578,6 @@ start_harness() {
   if [[ -n "${HARNESS_ROOT}" ]]; then
     HARNESS_ROOTS+=("${HARNESS_ROOT}")
   fi
-  DEVICE_ENDPOINT="${ENDPOINT%%://*}://localhost:${PORT}/v1"
   echo "Harness endpoint: ${ENDPOINT}"
   echo "Device endpoint: ${DEVICE_ENDPOINT}"
   echo "Sessions: ${SESSIONS}"
@@ -617,13 +617,6 @@ reset_test_apps() {
   "${ADB_BIN}" -s "${DEVICE_SERIAL}" shell cmd appops set "${APP_ID}" POST_NOTIFICATION allow >/dev/null 2>&1 || true
   "${ADB_BIN}" -s "${DEVICE_SERIAL}" shell rm -rf "/sdcard/Android/data/${APP_ID}/files/test-artifacts" >/dev/null 2>&1 || true
   "${ADB_BIN}" -s "${DEVICE_SERIAL}" shell rm -rf "/sdcard/Android/data/${TEST_APP_ID}/files/test-artifacts" >/dev/null 2>&1 || true
-}
-
-ensure_adb_reverse() {
-  export ADB_REVERSE_PORT="${PORT}"
-  echo "Ensuring adb reverse tcp:${PORT}..."
-  "${ADB_BIN}" -s "${DEVICE_SERIAL}" reverse --remove-all >/dev/null 2>&1 || true
-  "${ADB_BIN}" -s "${DEVICE_SERIAL}" reverse "tcp:${PORT}" "tcp:${PORT}" >/dev/null 2>&1 || true
 }
 
 if [[ ! -x "${ADB_BIN}" ]]; then
@@ -670,7 +663,7 @@ ADB_SERIAL="${DEVICE_SERIAL}"
 export ADB_SERIAL
 export ADB="${ADB_BIN}"
 
-"${ANDROID_DIR}/scripts/ensure-emu-keyboard.sh"
+"${ANDROID_DIR}/scripts/ensure-emu-keyboard.sh" --wait-only
 
 verify_emulator_profile
 
@@ -683,7 +676,6 @@ if ! "${ADB_BIN}" -s "${DEVICE_SERIAL}" shell pm list instrumentation | grep -Fx
   exit 1
 fi
 start_harness 2
-ensure_adb_reverse
 
 echo "Running native AndroidJUnitRunner instrumentation..."
 run_selected_tests() {
@@ -709,7 +701,6 @@ run_selected_tests() {
       fi
     done
     reset_test_apps
-    ensure_adb_reverse
     if [[ "${#test_names[@]}" -eq 1 ]]; then
       echo "Running ${test_names[0]}..."
     else
@@ -755,11 +746,9 @@ run_selected_tests() {
       flush_batch || break
       stop_harness
       start_harness 0
-      ensure_adb_reverse
       run_test_batch "${test_name}" || break
       stop_harness
       start_harness 2
-      ensure_adb_reverse
       continue
     fi
     if [[ "${test_name}" == "${QUIET_HOST_TEST}" || "${test_name}" == "${BACKGROUND_WALL_TEST}" ||
@@ -769,13 +758,11 @@ run_selected_tests() {
       export LINGON_ANDROID_HARNESS_HOST_SHELL=/bin/sh
       export LINGON_ANDROID_HARNESS_WALL_CLOCK=mock
       start_harness 2
-      ensure_adb_reverse
       unset LINGON_ANDROID_HARNESS_HOST_SHELL LINGON_ANDROID_HARNESS_WALL_CLOCK
       run_test_batch "${test_name}" || break
       stop_harness
       unset LINGON_ANDROID_HARNESS_HOST_SHELL LINGON_ANDROID_HARNESS_WALL_CLOCK
       start_harness 2
-      ensure_adb_reverse
       continue
     fi
     BATCH+=("${test_name}")

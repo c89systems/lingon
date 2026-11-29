@@ -44,7 +44,7 @@ func TestAttachHonorsRetryAfter(t *testing.T) {
 
 	sessionID := "session_retry_attach"
 	_ = h.StartHost(ptytest.HostOptions{SessionID: sessionID})
-	waitForHost(t, h, sessionID, 3*time.Second)
+	waitForSessions(t, h.Clock(), h.Endpoint(), h.AccessToken(), []string{sessionID})
 
 	drainConnectTokens(t, h.Endpoint()+"/ws/client", 2)
 

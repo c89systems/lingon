@@ -27,17 +27,27 @@ rendering pipeline.
   including Ctrl+Alt chords. Other IME text retains its Unicode characters,
   including emoji and supplementary characters, while FN remains enabled.
 - Entering FN also enables text selection. Drag one finger over terminal cells
-  to select; selected cells have a white background. Drag two fingers to pan or pinch to
-  zoom while selection is active. Hold the dragging finger near any edge to
-  scroll and extend the selection beyond the viewport, including into older
-  scrollback. Two-finger holds, pans and pinches preserve the selected range;
-  lifting either finger does not start a new selection. Loaded history stays
-  available while selected text may be offscreen. Tap the terminal to show the
-  keyboard again.
-  Leaving FN clears the selection.
+  to select text, then drag either selection handle to adjust that endpoint.
+  Touch and hold the highlighted text for Android's floating menu with
+  **Copy**, **Select all**, **Share**, and **Paste** when input is available.
+  **Select all** covers the live screen and loaded scrollback. Hold a selection
+  drag or handle near an edge to extend the range beyond the viewport. Two-finger
+  holds, pans, and pinches preserve the range and keep loaded history available.
+  Tap the terminal to show the keyboard again. Leaving FN clears the selection.
 - FN+C copies the selected text to Android's clipboard. FN+V pastes the current
   Android clipboard contents into the active terminal, including after switching
   sessions.
+- In FN mode, the **-** quick key becomes **IMG** (also available in the compact
+  landscape key row). IMG opens Android's photo picker for one PNG or JPEG.
+  Older devices use the system document picker. Lingon sends the original image
+  to the selected session's X clipboard. The host also offers a PNG version
+  of a JPEG if it fits within 32 MiB, then sends Ctrl+V to the application.
+  The upload uses the same transfer path as terminal attach. No broad photo
+  library permission is required. Images are limited to 32 MiB, 33,554,432
+  decoded pixels and 32,768 pixels per side. Upload requires an unlocked,
+  connected, input-enabled session. Cancelling the picker sends nothing.
+  Switching sessions or losing control cancels pending image reads and uploads.
+  An upload is tied to its connection and stops if that connection closes.
 
 When history and live terminal rows are visible together, a subtle dashed line
 marks their boundary. It occupies the final pixel row of history, stays one
@@ -144,10 +154,8 @@ cd android
 make release
 ```
 
-The Make target obtains version name/code from the lifecycle's exact lightweight
-tag policy. Untagged local builds use `v0.0.0` and code `1`; they are rehearsals.
-Raw Gradle defaults are not release identity. Official squash/tag, verification,
-packaging and publication use the root [release lifecycle](../RELEASE.md).
+Official squash/tag, verification, packaging and publication use the root
+[release lifecycle](../RELEASE.md), which supplies the release identity to Gradle.
 
 Install a specific verified APK without rebuilding it:
 
@@ -171,8 +179,10 @@ test fixtures.
 ## Integration tests (fully automated)
 
 The harness-driven integration suite spins up an in-process Lingon server with
-two host sessions, wires the emulator, injects the CA cert, and runs the
-`EndToEndTest` instrumentation class by default. Other instrumentation classes
+two host sessions, injects the CA cert, and runs the `EndToEndTest`
+instrumentation class by default. The owned emulator reaches the test relay
+on host loopback through `10.0.2.2`. ADB handles device setup, instrumentation,
+and evidence collection. Other instrumentation classes
 require explicit selection. Root `make prerelease` discovers and runs all
 classes plus the separate cleartext case as part of the full release gate.
 
@@ -204,6 +214,7 @@ Run a single instrumentation test with:
 
 ```bash
 LINGON_IT_ONLY=foreground_manual_wall_delivery_does_not_post_system_notification make integration-test
+LINGON_IT_ONLY=fn_image_picker_jpeg_reaches_remote_x_clipboard make integration-test
 LINGON_IT_CLASS=systems.pkt.lingon.terminal.TerminalGridViewInstrumentedTest#selectionDragCopiesCellsWithWhiteHighlightAndTwoFingerPanPreservesSelection make integration-test
 ```
 
@@ -240,7 +251,8 @@ make list-presets
   37.0 for compilation, and Build Tools 36.0.0. The app's minimum Android API
   remains 26; the phone does not need to match the compile SDK.
 - The app default endpoint is `https://localhost:12843/v1` and can be changed in-app.
-- HTTPS is required; endpoints must start with `https://`.
+- Use an `https://` endpoint in release builds. Debug builds permit cleartext
+  HTTP for local verification.
 - Shared-session authentication retries network errors and HTTP 408, 429, and
   5xx responses automatically, using reconnect backoff and the server's
   Retry-After interval. Invalid-token responses remain errors requiring a valid

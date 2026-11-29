@@ -22,13 +22,16 @@ type BootstrapOptions struct {
 	Config Config
 	// Force overwrites an existing config file.
 	Force bool
-	// RegenerateCertificates forces TLS certificate regeneration.
+	// RegenerateCertificates replaces the local CA and server certificate.
+	// Clients that trusted the previous CA will need the new certificate.
 	RegenerateCertificates bool
 	// Logger records bootstrap output.
 	Logger pslog.Logger
 }
 
-// Bootstrap initializes TLS assets and writes the config to the default path.
+// Bootstrap initializes configuration at DefaultConfigFileName under
+// cfg.Server.DataDir, or at DefaultConfigPath when DataDir is empty.
+// It leaves an existing config alone.
 func Bootstrap(ctx context.Context, cfg Config, logger pslog.Logger) (string, error) {
 	configPath := ""
 	if strings.TrimSpace(cfg.Server.DataDir) != "" {
@@ -41,7 +44,9 @@ func Bootstrap(ctx context.Context, cfg Config, logger pslog.Logger) (string, er
 	})
 }
 
-// BootstrapWithOptions writes configuration and initializes TLS assets.
+// BootstrapWithOptions returns the configuration path. It creates local TLS
+// assets for auto and bundle modes when writing configuration. An existing
+// config is reused for certificate regeneration unless Force is set.
 func BootstrapWithOptions(ctx context.Context, opts BootstrapOptions) (string, error) {
 	logger := opts.Logger
 	if logger == nil {

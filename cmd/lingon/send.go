@@ -26,7 +26,16 @@ func NewSendCommand(loader *lingon.Loader) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "send <session-id> -- <input tokens...>",
 		Short: "Send input to a Lingon session",
-		Args:  cobra.ArbitraryArgs,
+		Long: `Send terminal input without opening an interactive client.
+
+Semicolons separate commands. Lingon appends a newline after each command
+unless --no-newline is set. Use key tokens such as {ENTER}, {C-C} and {UP},
+or use {W250ms} to pause before the next input. Quote these tokens or command
+strings as needed for your shell. Terminal output and command status are
+not returned.`,
+		Example: `  lingon send build-shell -- 'pwd; {W250ms}ls'
+  lingon send -x --no-newline local-shell -- '{C-C}'`,
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			headlessMode, err := cmd.Flags().GetBool("headless")
 			if err != nil {
@@ -187,7 +196,7 @@ func NewSendCommand(loader *lingon.Loader) *cobra.Command {
 	flags.BoolVarP(&requestControl, "request-control", "", false, "request controller lease on connect")
 	flags.StringVar(&authFile, "auth-file", lingon.DefaultAuthPath(), "path to auth file")
 	flags.StringVar(&logFile, "log-file", "", "path to client log file (disabled if empty)")
-	flags.BoolVar(&noNewline, "no-newline", false, "disable auto-newline when sending input tokens")
+	flags.BoolVar(&noNewline, "no-newline", false, "omit the automatic newline after each command")
 	registerEndpointFlagCompletion(cmd, loader)
 
 	cmd.ValidArgsFunction = attachSessionCompletion(loader, &endpoint, &accessToken, &authFile)

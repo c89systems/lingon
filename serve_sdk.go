@@ -17,13 +17,17 @@ import (
 	"pkt.systems/pslog"
 )
 
-// ServeOptions configures the relay/server run.
+// ServeOptions configures a relay.
 type ServeOptions struct {
+	// Config supplies the server settings directly. Use DefaultConfig,
+	// ConfigForDir or Loader.Load to construct it before calling Serve.
 	Config Config
 	Logger pslog.Logger
 }
 
-// Serve runs the Lingon relay server.
+// Serve runs the HTTPS and WebSocket relay and its Web UI. The relay holds
+// exclusive ownership of its state directory until it stops. Serve blocks
+// until an error, context cancellation, SIGINT or SIGTERM.
 func Serve(ctx context.Context, opts ServeOptions) error {
 	cfg := opts.Config
 	logger := opts.Logger

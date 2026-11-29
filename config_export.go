@@ -27,7 +27,7 @@ type WebUIConfig = config.WebUIConfig
 // WallConfig configures relay wall behavior.
 type WallConfig = config.WallConfig
 
-// Loader wraps configuration loading via Viper.
+// Loader decodes file, environment and caller-supplied Viper settings.
 type Loader = config.Loader
 
 const (
@@ -56,7 +56,8 @@ const (
 	DefaultTLSMode = config.DefaultTLSMode
 	// DefaultClientEndpoint is the default client endpoint.
 	DefaultClientEndpoint = config.DefaultClientEndpoint
-	// DefaultSessionID is the default session ID.
+	// DefaultSessionID is the fallback ID for a local Interactive session that
+	// is not published.
 	DefaultSessionID = config.DefaultSessionID
 	// DefaultTerminalCols is the default terminal column count.
 	DefaultTerminalCols = config.DefaultTerminalCols
@@ -94,17 +95,20 @@ const (
 	DefaultWallInactiveAfter = config.DefaultWallInactiveAfter
 )
 
-// NewLoader returns a config loader with defaults wired.
+// NewLoader configures lookup from DefaultConfigPath and LINGON_ environment
+// variables. Use DefaultConfig for a complete configuration without a file.
 func NewLoader() *config.Loader {
 	return config.NewLoader()
 }
 
-// DefaultConfig returns default Lingon configuration.
+// DefaultConfig returns default settings rooted at DefaultConfigDir without
+// reading the config file.
 func DefaultConfig() Config {
 	return config.DefaultConfig()
 }
 
-// BootstrapConfig returns default Lingon configuration with relative paths.
+// BootstrapConfig returns defaults with paths suitable for writing a new config
+// file. The configuration loader resolves the relative paths on load.
 func BootstrapConfig() Config {
 	return config.BootstrapConfig()
 }
@@ -119,7 +123,7 @@ func ConfigForDir(dir string) Config {
 	return config.ForDir(dir)
 }
 
-// DefaultConfigDir returns the default config directory.
+// DefaultConfigDir returns the LINGON_CONFIG_DIR override or ~/.lingon.
 func DefaultConfigDir() string {
 	return config.DefaultConfigDir()
 }
@@ -164,7 +168,8 @@ func DefaultWallInactiveAfterLevels() []time.Duration {
 	return config.DefaultWallInactiveAfterLevels()
 }
 
-// ParseWallInactiveAfterLevels parses wall inactivity level CSV configuration.
+// ParseWallInactiveAfterLevels parses comma-separated positive Go durations.
+// It preserves order, removes duplicates and uses the defaults for blank input.
 func ParseWallInactiveAfterLevels(raw string) ([]time.Duration, error) {
 	return config.ParseWallInactiveAfterLevels(raw)
 }

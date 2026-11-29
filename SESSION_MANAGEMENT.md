@@ -23,6 +23,11 @@ running shell's cwd. Embedded hosts can specify
 `InteractiveOptions.HeadlessExecutable` when their own executable is not the
 Lingon CLI; `ConfigDir` and `ConfigFile` select the child configuration.
 
+Each new detached child gets its own authenticated loopback X11 clipboard,
+including when its parent uses an external display. To use an external clipboard
+for a detached session, start that session explicitly with
+`lingonx --external-clipboard`. See [image paste](README.md#paste-an-image-into-an-attached-terminal).
+
 Child creation reuses the host's selected auth file. Token-only hosts pass the
 current credential through a private inherited pipe; the child consumes and
 closes it before starting the terminal. Generated child arguments and environment
@@ -146,7 +151,9 @@ These runtime settings survive attach/relay reconnects but not an owner restart.
 
 Completions include directory symlinks, exclude ordinary files and terminal
 control characters, and never traverse the whole tree. Oversized result sets
-produce an explicit request to refine the prefix. Directory and save requests
+produce an explicit request to refine the prefix. Tab and Shift+Tab cycle
+matching siblings. Ctrl+F or an arrow accepts the selected directory and
+previews its children. Enter commits the entered path. Directory and save requests
 are bounded by the input owner's injected clock. Typing refines a cached or
 in-flight lookup at the same level; changing levels starts a new asynchronous
 query. Tab/Enter wait for their result before later keys run,

@@ -3,7 +3,12 @@ package systems.pkt.lingon
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.Instrumentation
 import android.content.ClipData
+import android.content.ContentValues
+import android.content.Intent
+import android.net.Uri
+import android.provider.MediaStore
 import android.content.ClipboardManager
 import android.service.notification.StatusBarNotification
 import android.graphics.Bitmap
@@ -12,6 +17,7 @@ import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
 import androidx.activity.compose.setContent
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.IntentCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.rule.GrantPermissionRule
 import androidx.compose.ui.test.assertCountEquals
@@ -47,6 +53,7 @@ import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -73,6 +80,10 @@ import okhttp3.WebSocket
 import systems.pkt.lingon.data.relay.RelayWebSocketClient
 import systems.pkt.lingon.protocol.Frame
 import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
+import java.util.Random
+import java.util.regex.Pattern
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Mac
@@ -104,6 +115,7 @@ import systems.pkt.lingon.viewmodel.AppViewModel
 import systems.pkt.lingon.viewmodel.AppViewModelFactory
 import systems.pkt.lingon.viewmodel.UiState
 import systems.pkt.lingon.terminal.TerminalGridView
+import systems.pkt.lingon.terminal.SelectionHandle
 import systems.pkt.lingon.terminal.TerminalPalette
 import systems.pkt.lingon.terminal.TerminalSnapshot
 import systems.pkt.lingon.terminal.TerminalViewportState
@@ -128,6 +140,7 @@ class EndToEndTest {
     private val screenshotRunId = UUID.randomUUID().toString().take(8)
     private val startedHeadlessSessions = linkedSetOf<String>()
     private val startedHostSessions = linkedSetOf<String>()
+    private val imageFixtures = mutableListOf<Uri>()
 
     @Before
     fun ensureBackendReachable() {
@@ -139,6 +152,8 @@ class EndToEndTest {
 
     @After
     fun restoreDeviceState() {
+        imageFixtures.forEach { uri -> runCatching { composeRule.activity.contentResolver.delete(uri, null, null) } }
+        imageFixtures.clear()
         runCatching { restoreNotificationDelivery() }
         runCatching { restoreSoftInputAdjustResize() }
         runCatching { resumeActivity() }
@@ -158,6 +173,176 @@ class EndToEndTest {
     @Test
     fun top_bar_settings_is_accessible() {
         assertTopBarSafe()
+    }
+
+    @Test
+    fun fn_image_picker_png_reaches_remote_x_clipboard() {
+        imagePickerRoundTrip(Bitmap.CompressFormat.PNG, "image/png", large = true)
+    }
+
+    @Test
+    fun fn_image_picker_jpeg_reaches_remote_x_clipboard() {
+        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        try {
+            imagePickerRoundTrip(Bitmap.CompressFormat.JPEG, "image/jpeg", large = false, landscape = true)
+        } finally {
+            device.setOrientationNatural()
+            device.unfreezeRotation()
+        }
+    }
+
+    @Test
+    fun fn_image_picker_cancel_does_not_send_a_paste_key() {
+        val sessionId = prepareImageProbe()
+        focusTerminalInput()
+        composeRule.onNodeWithText("ALT").performClick()
+        composeRule.onNodeWithText("ALT").performClick()
+        composeRule.onNodeWithText("IMG").assertIsEnabled().performClick()
+        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        assertTrue(device.wait(Until.hasObject(By.textContains("Photos")), 10_000L))
+        device.pressBack()
+        waitUntilNoError(10_000L) { !appViewModel().state.value.imagePickerOpen }
+        composeRule.runOnUiThread { appViewModel().sendRawInput("z") }
+        waitUntilNoError(10_000L) { snapshotContainsToken("ECHO_${sessionId} 7a") }
+        assertFalse(snapshotContainsToken("ECHO_${sessionId} 16"))
+        assertFalse(appViewModel().state.value.imageUploadInProgress)
+    }
+
+    @Test
+    fun image_control_handoff_cancels_pending_provider_read() {
+        val sessionId = prepareImageProbe()
+        val model = appViewModel()
+        waitUntilNoError(SHORT_UI_TIMEOUT_MS) { model.state.value.hasControl }
+        val application = composeRule.activity.application as LingonApplication
+        val bitmap = Bitmap.createBitmap(3, 3, Bitmap.Config.ARGB_8888)
+        val bytes = try {
+            ByteArrayOutputStream().also { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+        val image = systems.pkt.lingon.data.relay.ClipboardImage("image/png", bytes)
+        val reading = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseRead = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var peer: WebSocket? = null
+        try {
+            composeRule.runOnUiThread {
+                assertTrue(model.beginImagePick())
+                model.finishImagePick {
+                    reading.complete(Unit)
+                    // Model a provider whose read returns only after handoff,
+                    // even when its caller has already cancelled the operation.
+                    withContext(kotlinx.coroutines.NonCancellable) { releaseRead.await() }
+                    image
+                }
+            }
+            runBlocking { kotlinx.coroutines.withTimeout(10_000L) { reading.await() } }
+            assertTrue(model.state.value.imageUploadInProgress)
+            val inputNonce = model.state.value.localInputNonce
+            val controller = application.wsClient.connect(
+                RelayWebSocketClient.ConnectOptions(
+                    baseUrl = testConfig.endpoint.toHttpUrl(), sessionId = sessionId,
+                    clientId = "image-handoff-${UUID.randomUUID()}", cols = 0, rows = 0, wantsControl = true,
+                ),
+                object : RelayWebSocketClient.Listener {
+                    override fun onFrame(webSocket: WebSocket, frame: Frame) {}
+                },
+            )
+            peer = controller
+            waitUntilNoError(SHORT_UI_TIMEOUT_MS) { !model.state.value.hasControl }
+            assertTrue(model.state.value.canSendInput)
+            releaseRead.complete(Unit)
+            waitUntilNoError(SHORT_UI_TIMEOUT_MS) { !model.state.value.imageUploadInProgress }
+            assertFalse("stale image reclaimed control", model.state.value.hasControl)
+            assertEquals(inputNonce, model.state.value.localInputNonce)
+
+            // Peer input is a positive PTY-delivery fence after the old image
+            // operation ended. No cancelled paste key may precede it.
+            application.wsClient.sendInput(controller, byteArrayOf('z'.code.toByte()))
+            waitUntilNoError(SHORT_UI_TIMEOUT_MS) { snapshotContainsToken("ECHO_${sessionId} 7a") }
+            assertFalse("cancelled image sent Ctrl+V", snapshotContainsToken("ECHO_${sessionId} 16"))
+            assertFalse(snapshotContainsToken("IMAGE_$sessionId "))
+
+            // A new, explicit image paste still claims control and uses the
+            // real host X clipboard; the cancelled load does not disable IMG.
+            composeRule.runOnUiThread {
+                assertTrue(model.beginImagePick())
+                model.finishImagePick { image }
+            }
+            val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            waitUntilNoError(SHORT_UI_TIMEOUT_MS) {
+                snapshotContainsToken("IMAGE_$sessionId $hash image/png ${bytes.size}") &&
+                    !model.state.value.imageUploadInProgress && model.state.value.hasControl
+            }
+            assertEquals(inputNonce + 1, model.state.value.localInputNonce)
+        } finally {
+            releaseRead.complete(Unit)
+            peer?.close(1000, "image handoff test finished")
+        }
+    }
+
+    private fun prepareImageProbe(): String {
+        setEndpoint(testConfig.endpoint)
+        ensureLoggedOut()
+        loginWithConfiguredUser()
+        waitForTagNoError(TestTags.TerminalInput)
+        val id = "image-${UUID.randomUUID().toString().take(8)}"
+        startHostsViaHarness(1, sessionId = id, imageProbe = true)
+        selectSessionTab(id, timeoutMs = 10_000L)
+        waitUntilNoError(10_000L) { snapshotContainsToken("LINGON_READY $id") }
+        return id
+    }
+
+    private fun imagePickerRoundTrip(format: Bitmap.CompressFormat, mime: String, large: Boolean, landscape: Boolean = false) {
+        val sessionId = prepareImageProbe()
+        val side = if (large) 768 else 96
+        val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+        val random = Random(712358L)
+        val pixels = IntArray(side * side) { random.nextInt().or(0xff000000.toInt()) }
+        bitmap.setPixels(pixels, 0, side, 0, 0, side, side)
+        val bytes = try { ByteArrayOutputStream().also { assertTrue(bitmap.compress(format, 91, it)) }.toByteArray() }
+        finally { bitmap.recycle() }
+        if (large) assertTrue("PNG must cross a transfer acknowledgement window", bytes.size > 1024 * 1024)
+        val resolver = composeRule.activity.contentResolver
+        val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "lingon-${UUID.randomUUID()}.${if (mime == "image/png") "png" else "jpg"}")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Lingon")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }))
+        imageFixtures += uri
+        resolver.openOutputStream(uri)!!.use { it.write(bytes) }
+        resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        if (landscape) {
+            device.setOrientationLeft()
+            waitUntilNoError(10_000L) {
+                composeRule.activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE &&
+                    appViewModel().state.value.activeSessionId == sessionId && !appViewModel().state.value.sessionSyncing
+            }
+        }
+        focusTerminalInput()
+        if (!landscape) {
+            composeRule.onNodeWithText("-").assertIsEnabled().performClick()
+            waitUntilNoError(10_000L) { snapshotContainsToken("ECHO_${sessionId} 2d") }
+        }
+        composeRule.onNodeWithText("ALT").performClick()
+        composeRule.onNodeWithText("ALT").performClick()
+        composeRule.onNodeWithText("IMG").assertIsEnabled().performClick()
+        val thumbnail = device.wait(Until.findObject(By.res(Pattern.compile(".*:id/icon_thumbnail"))), 10_000L)
+            ?: device.wait(Until.findObject(By.desc(Pattern.compile("(?i)(photo|image).*"))), 5_000L)
+        assertTrue("Android photo picker must show the seeded photo", thumbnail != null)
+        thumbnail!!.click()
+        device.findObject(By.text(Pattern.compile("(?i)(add|select|done)")))?.click()
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        waitUntilNoError(20_000L) { snapshotContainsToken("IMAGE_$sessionId $hash $mime ${bytes.size}") }
+        if (mime == "image/jpeg") {
+            assertTrue("The host must also serve the JPEG as a PNG", snapshotContainsToken("IMAGE_PNG_$sessionId ${side}x$side"))
+        }
+        assertTrue(snapshotContainsToken("ECHO_${sessionId} 16"))
+        assertFalse(appViewModel().state.value.imageUploadInProgress)
+        composeRule.runOnUiThread { appViewModel().sendRawInput("z") }
+        waitUntilNoError(10_000L) { snapshotContainsToken("ECHO_${sessionId} 7a") }
     }
 
     @Test
@@ -1026,6 +1211,7 @@ class EndToEndTest {
         expectFunctionKey(KeyEvent.KEYCODE_1, "1b", "4f", "50")
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun fn_selection_copies_visible_cells_and_pastes_current_clipboard_in_another_session() {
         setEndpoint(testConfig.endpoint)
@@ -1051,7 +1237,11 @@ class EndToEndTest {
         selectSessionTab(sourceSession, timeoutMs = 10_000L)
         val clipboard = composeRule.activity.getSystemService(ClipboardManager::class.java)
         val previousClip = clipboard.primaryClip
-        fun selectEchoPrefix(sessionId: String) {
+        fun touch(view: TerminalGridView, action: Int, x: Float, y: Float, down: Long, elapsed: Long = 0L) {
+            val event = MotionEvent.obtain(down, down + elapsed, action, x, y, 0)
+            try { view.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        fun selectEchoPrefix(sessionId: String): Pair<Float, Float> {
             waitUntilNoError(10_000L) {
                 var visible = false
                 composeRule.runOnIdle {
@@ -1065,7 +1255,7 @@ class EndToEndTest {
                 }
                 visible
             }
-            composeRule.runOnIdle {
+            return composeRule.runOnIdle {
                 val view = findTerminalView() as? TerminalGridView ?: throw AssertionError("missing terminal grid")
                 val snapshot = stateForTest().activeSnapshot ?: throw AssertionError("missing terminal snapshot")
                 val row = (view.getVisibleStartRow() until view.getVisibleEndRowExclusive())
@@ -1083,23 +1273,101 @@ class EndToEndTest {
                 val x2 = (col + 3.5f) * cellWidth - view.getCameraOffsetXForTesting()
                 val y = (row + 0.5f) * cellHeight - view.getCameraOffsetYForTesting()
                 val time = SystemClock.uptimeMillis()
-                view.dispatchTouchEvent(MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, x1, y, 0))
-                view.dispatchTouchEvent(MotionEvent.obtain(time, time + 16, MotionEvent.ACTION_MOVE, x2, y, 0))
-                view.dispatchTouchEvent(MotionEvent.obtain(time, time + 32, MotionEvent.ACTION_UP, x2, y, 0))
+                touch(view, MotionEvent.ACTION_DOWN, x1, y, time)
+                touch(view, MotionEvent.ACTION_MOVE, x2, y, time, 16)
+                touch(view, MotionEvent.ACTION_UP, x2, y, time, 32)
                 assertEquals("ECHO", view.selectedText())
+                x1 to y
             }
+        }
+        val scheduler = TestCoroutineScheduler()
+        fun holdSelection(anchor: Pair<Float, Float>) {
+            composeRule.runOnIdle {
+                val view = findTerminalView() as TerminalGridView
+                view.selectionScrollDispatcher = StandardTestDispatcher(scheduler)
+                val time = SystemClock.uptimeMillis()
+                val duration = ViewConfiguration.getLongPressTimeout().toLong() + 1
+                touch(view, MotionEvent.ACTION_DOWN, anchor.first, anchor.second, time)
+                scheduler.advanceTimeBy(duration)
+                scheduler.runCurrent()
+                touch(view, MotionEvent.ACTION_UP, anchor.first, anchor.second, time, duration)
+            }
+        }
+        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+        fun clickSelectionAction(label: String) {
+            val selector = By.text(label)
+            val item = device.wait(Until.findObject(selector), 2_000L) ?: run {
+                device.wait(Until.findObject(By.desc("More options")), 5_000L)?.click()
+                device.wait(Until.findObject(selector), 5_000L)
+            }
+            requireNotNull(item) { "missing Android selection action $label" }.click()
         }
         try {
             composeRule.onNodeWithText("ALT").performClick()
             composeRule.onNodeWithText("ALT").performClick()
             assertTrue(hasTextNode("FN"))
 
-            selectEchoPrefix(sourceSession)
+            val anchor = selectEchoPrefix(sourceSession)
             sendKeyStroke(KeyEvent.KEYCODE_C)
             waitUntilNoError(10_000L) {
                 clipboard.primaryClip?.getItemAt(0)?.coerceToText(composeRule.activity)?.toString() == "ECHO"
             }
             assertTrue("FN was reset after copy", hasTextNode("FN"))
+
+            composeRule.runOnIdle {
+                val view = findTerminalView() as TerminalGridView
+                val handle = requireNotNull(view.getSelectionHandleBoundsForTesting(SelectionHandle.End))
+                val x = handle.exactCenterX()
+                val y = handle.exactCenterY()
+                val nextX = x + view.getScaledCellWidthForTesting()
+                val time = SystemClock.uptimeMillis()
+                touch(view, MotionEvent.ACTION_DOWN, x, y, time)
+                touch(view, MotionEvent.ACTION_MOVE, nextX, y, time, 16)
+                touch(view, MotionEvent.ACTION_UP, nextX, y, time, 32)
+                assertEquals("ECHO_", view.selectedText())
+            }
+            holdSelection(anchor)
+            clickSelectionAction(composeRule.activity.getString(android.R.string.copy))
+            waitUntilNoError(10_000L) {
+                clipboard.primaryClip?.getItemAt(0)?.coerceToText(composeRule.activity)?.toString() == "ECHO_"
+            }
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val shared = java.util.concurrent.LinkedBlockingQueue<Intent>()
+            val shareMonitor = object : Instrumentation.ActivityMonitor() {
+                override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                    if (intent.action != Intent.ACTION_CHOOSER) return null
+                    shared.add(intent)
+                    return Instrumentation.ActivityResult(0, null)
+                }
+            }
+            instrumentation.addMonitor(shareMonitor)
+            try {
+                holdSelection(anchor)
+                clickSelectionAction(composeRule.activity.getString(R.string.terminal_share_selection))
+                val chooser = requireNotNull(shared.poll(5L, java.util.concurrent.TimeUnit.SECONDS))
+                val intent = requireNotNull(IntentCompat.getParcelableExtra(chooser, Intent.EXTRA_INTENT, Intent::class.java))
+                assertEquals(Intent.ACTION_SEND, intent.action)
+                assertEquals("text/plain", intent.type)
+                assertEquals("ECHO_", intent.getStringExtra(Intent.EXTRA_TEXT))
+            } finally {
+                instrumentation.removeMonitor(shareMonitor)
+            }
+            holdSelection(anchor)
+            clickSelectionAction(composeRule.activity.getString(android.R.string.paste))
+            waitUntilNoError(10_000L) {
+                readTerminalDebugInfo()?.cursorLine?.trimEnd() == "${sourceSession}\$ ECHO_"
+            }
+            holdSelection(anchor)
+            clickSelectionAction(composeRule.activity.getString(android.R.string.selectAll))
+            composeRule.runOnIdle {
+                val view = findTerminalView() as TerminalGridView
+                assertTrue(view.selectedText().orEmpty().contains("ECHO_${sourceSession} 61"))
+            }
+            selectEchoPrefix(sourceSession)
+            sendKeyStroke(KeyEvent.KEYCODE_C)
+            waitUntilNoError(10_000L) {
+                clipboard.primaryClip?.getItemAt(0)?.coerceToText(composeRule.activity)?.toString() == "ECHO"
+            }
 
             composeRule.onNodeWithText("FN").performClick()
             composeRule.runOnIdle {
@@ -3153,12 +3421,14 @@ class EndToEndTest {
         val original = readTerminalDebugInfo()
             ?: throw AssertionError("missing original terminal debug info")
         val originalSessionId = original.activeSessionId
-        val tallSessionId = startHostsViaHarness(count = 1, cols = 110, rows = 50).single()
+        val tallSessionId = startHostsViaHarness(count = 1, cols = 110, rows = 50, shell = "/bin/sh").single()
         try {
             selectSessionForFixture(tallSessionId, expectedCols = 110, expectedRows = 50)
             resetZoomPan()
             val baseline = waitForTerminalDebugInfo(TERMINAL_READY_TIMEOUT_MS) { info ->
                 info.activeSessionId == tallSessionId &&
+                    info.hasControl &&
+                    info.cursorLine == "${tallSessionId}\$" &&
                     info.cols == 110 &&
                     info.rows == 50 &&
                     info.viewRows > 0 &&
@@ -3189,11 +3459,11 @@ class EndToEndTest {
 
             val partialCount = max(3, visibleRows - 4)
             val partialEnd = 100 + partialCount
-            sendTerminalInput("seq 101 $partialEnd")
+            sendTerminalInput("seq 101 $partialEnd; echo PARTIAL_\$(echo READY)")
             sendTerminalEnter()
             val partial = waitForTerminalDebugInfo(timeoutMs = 20_000L) { info ->
-                info.lastFrameSeq > zoomed.lastFrameSeq &&
-                    info.hash != zoomed.hash
+                info.activeSessionId == tallSessionId && info.prevLine == "PARTIAL_READY" &&
+                    info.cursorLine == baseline.cursorLine
             } ?: throw AssertionError("partial terminal output did not render")
             assertTrue(
                 "invalid visible range ${partial.visibleStartRow}..${partial.visibleEndRowExclusive}",
@@ -3645,156 +3915,85 @@ class EndToEndTest {
 
     @Test
     fun keyboard_tab_switch_preserves_bottom_anchor_visual() {
-        if (testConfig.sessions.size < 2) return
         setEndpoint(testConfig.endpoint)
         ensureLoggedOut()
+        enableSoftKeyboardWithHardwareKeyboard()
         clearScreenshotArtifacts()
 
         loginWithConfiguredUser()
-        val first = activeSessionId()
-        val second = testConfig.sessions.firstOrNull { it != first } ?: return
-        waitForTerminalReady(timeoutMs = TERMINAL_READY_TIMEOUT_MS)
-        assertTerminalResponsive(first)
-        composeRule.runOnIdle {
-            appViewModel().resetZoomAndPan()
-        }
-        selectSessionTab(second, timeoutMs = 10_000L)
-        waitUntilNoError(10_000L) { activeSessionId() == second }
-        assertTerminalResponsive(second)
-        composeRule.runOnIdle {
-            appViewModel().resetZoomAndPan()
-        }
-        selectSessionTab(first, timeoutMs = 10_000L)
-        waitUntilNoError(10_000L) { activeSessionId() == first }
-        composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-        composeRule.waitForIdle()
-        val firstBeforeLoad = readTerminalDebugInfo() ?: throw AssertionError("missing terminal debug info before loading first tab")
-        sendTerminalInput("seq 1 60")
-        sendTerminalEnter()
-        waitUntilNoError(20_000L) {
-            val info = readTerminalDebugInfo()
-            info != null &&
-                info.activeSessionId == first &&
-                info.lastFrameSeq > firstBeforeLoad.lastFrameSeq &&
-                info.hash != firstBeforeLoad.hash
+        waitForTerminalReady()
+        // Quiet shells give each tab completed, distinguishable output.
+        val (first, second) = startHostsViaHarness(count = 2, shell = "/bin/sh", initialLines = 80)
+        for (sessionId in listOf(first, second)) {
+            selectSessionTab(sessionId, timeoutMs = 10_000L)
+            waitForTerminalDebugInfo { info ->
+                info.activeSessionId == sessionId && !stateForTest().sessionSyncing &&
+                    info.prevLine == "LINE_${sessionId} 079"
+            }
+            resetZoomPan()
         }
 
-        composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-        waitUntilNoError(10_000L) { hasTextNode("CTRL") }
+        fun checkTab(sessionId: String, label: String) {
+            selectSessionTab(sessionId, timeoutMs = 10_000L)
+            waitUntilNoError(10_000L) {
+                activeSessionId() == sessionId && !stateForTest().sessionSyncing
+            }
+            focusTerminalInput()
+            waitUntilNoError(10_000L) {
+                hasTextNode("CTRL") && readImeBottomInsetPx() > readNavigationBottomInsetPx()
+            }
+            assertTerminalViewportAboveQuickKeys(label)
+            assertLiveBottomAnchored(label, lastOutput = "LINE_${sessionId} 079")
+        }
+
+        checkTab(first, "first loaded tab")
         captureScreenshot("tab-first-loaded")
-        val firstLoaded = readTerminalDebugInfo() ?: throw AssertionError("missing terminal debug info for first loaded tab")
-
-        selectSessionTab(second, timeoutMs = 10_000L)
-        waitUntilNoError(10_000L) { activeSessionId() == second }
-        composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-        composeRule.waitForIdle()
-        val secondBeforeLoad = readTerminalDebugInfo() ?: throw AssertionError("missing terminal debug info before loading second tab")
-        sendTerminalInput("seq 1001 1060")
-        sendTerminalEnter()
-        waitUntilNoError(20_000L) {
-            val info = readTerminalDebugInfo()
-            info != null &&
-                info.activeSessionId == second &&
-                info.lastFrameSeq > secondBeforeLoad.lastFrameSeq &&
-                info.hash != secondBeforeLoad.hash
-        }
-        composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-        waitUntilNoError(10_000L) { hasTextNode("CTRL") }
+        checkTab(second, "second loaded tab")
         captureScreenshot("tab-second-loaded")
-
-        var firstRestored: TerminalDebugInfo? = null
         repeat(20) { hop ->
-            val hopNumber = hop + 1
-
-            selectSessionTab(first, timeoutMs = 10_000L)
-            waitUntilNoError(10_000L) {
-                val info = readTerminalDebugInfo()
-                info != null && info.activeSessionId == first
-            }
-            composeRule.waitForIdle()
-            Thread.sleep(150)
-            captureScreenshot("tab-first-hop-${hopNumber}-immediate")
-            waitUntilNoError(10_000L) {
-                val info = readTerminalDebugInfo()
-                info != null && info.activeSessionId == first && !stateForTest().sessionSyncing
-            }
-            composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-            waitUntilNoError(10_000L) { hasTextNode("CTRL") }
-            assertLiveBottomAnchored("first tab hop $hopNumber")
-            captureScreenshot("tab-first-hop-${hopNumber}-settled")
-            if (hop == 0) {
-                firstRestored = readTerminalDebugInfo()
-            }
-
-            selectSessionTab(second, timeoutMs = 10_000L)
-            waitUntilNoError(10_000L) {
-                val info = readTerminalDebugInfo()
-                info != null && info.activeSessionId == second
-            }
-            composeRule.waitForIdle()
-            Thread.sleep(150)
-            captureScreenshot("tab-second-hop-${hopNumber}-immediate")
-            waitUntilNoError(10_000L) {
-                val info = readTerminalDebugInfo()
-                info != null && info.activeSessionId == second && !stateForTest().sessionSyncing
-            }
-            composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-            waitUntilNoError(10_000L) { hasTextNode("CTRL") }
-            assertLiveBottomAnchored("second tab hop $hopNumber")
-            captureScreenshot("tab-second-hop-${hopNumber}-settled")
+            checkTab(first, "first tab hop ${hop + 1}")
+            checkTab(second, "second tab hop ${hop + 1}")
         }
-
-        val restored = firstRestored ?: throw AssertionError("missing terminal debug info after restoring first tab")
-        assertEquals(first, restored.activeSessionId)
-        assertTrue(
-            "visible terminal content changed across tab switch: before=${firstLoaded.hash} after=${restored.hash}",
-            firstLoaded.hash == restored.hash || restored.lastFrameSeq >= firstLoaded.lastFrameSeq,
-        )
     }
 
     @Test
     fun keyboard_hide_show_preserves_bottom_anchor_visual() {
         setEndpoint(testConfig.endpoint)
         ensureLoggedOut()
+        enableSoftKeyboardWithHardwareKeyboard()
         clearScreenshotArtifacts()
 
         loginWithConfiguredUser()
-        waitForTerminalReady(timeoutMs = TERMINAL_READY_TIMEOUT_MS)
-        activeSessionId()
-        composeRule.runOnIdle {
-            appViewModel().resetZoomAndPan()
+        waitForTerminalReady()
+        val sessionId = startHostsViaHarness(count = 1, shell = "/bin/sh", initialLines = 80).single()
+        val lastOutput = "LINE_${sessionId} 079"
+        selectSessionTab(sessionId, timeoutMs = 10_000L)
+        waitForTerminalDebugInfo { info ->
+            info.activeSessionId == sessionId && !stateForTest().sessionSyncing && info.prevLine == lastOutput
         }
-        composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-        composeRule.waitForIdle()
+        resetZoomPan()
 
-        val beforeLoad = readTerminalDebugInfo()
-            ?: throw AssertionError("missing terminal debug info before loading keyboard hide/show fixture")
-        sendTerminalInput("seq 1 60")
-        sendTerminalEnter()
-        waitUntilNoError(20_000L) {
-            val info = readTerminalDebugInfo()
-            info != null &&
-                info.lastFrameSeq > beforeLoad.lastFrameSeq &&
-                info.hash != beforeLoad.hash
+        focusTerminalInput()
+        waitUntilNoError(10_000L) {
+            hasTextNode("CTRL") && readImeBottomInsetPx() > readNavigationBottomInsetPx()
         }
-        assertLiveBottomAnchored("keyboard precheck")
-        captureScreenshot("keyboard-precheck")
-
-        composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-        waitUntilNoError(10_000L) { hasTextNode("CTRL") }
         assertTerminalViewportAboveQuickKeys("keyboard visible initial")
-        assertLiveBottomAnchored("keyboard visible initial")
+        assertLiveBottomAnchored("keyboard visible initial", lastOutput)
         captureScreenshot("keyboard-visible-initial")
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-        waitUntilNoError(10_000L) { !hasTextNode("CTRL") }
-        assertLiveBottomAnchored("keyboard hidden")
+        waitUntilNoError(10_000L) {
+            !hasTextNode("CTRL") && readImeBottomInsetPx() <= readNavigationBottomInsetPx()
+        }
+        assertLiveBottomAnchored("keyboard hidden", lastOutput)
         captureScreenshot("keyboard-hidden")
 
-        composeRule.onNodeWithTag(TestTags.TerminalFocus).performClick()
-        waitUntilNoError(10_000L) { hasTextNode("CTRL") }
+        focusTerminalInput()
+        waitUntilNoError(10_000L) {
+            hasTextNode("CTRL") && readImeBottomInsetPx() > readNavigationBottomInsetPx()
+        }
         assertTerminalViewportAboveQuickKeys("keyboard visible restored")
-        assertLiveBottomAnchored("keyboard visible restored")
+        assertLiveBottomAnchored("keyboard visible restored", lastOutput)
         captureScreenshot("keyboard-visible-restored")
     }
 
@@ -4227,35 +4426,30 @@ class EndToEndTest {
 
     @Test
     fun tab_switch_after_heavy_output_renders_latest_frame_without_input() {
-        if (testConfig.sessions.size < 2) return
         setEndpoint(testConfig.endpoint)
         ensureLoggedOut()
 
         loginWithConfiguredUser()
-        val first = activeSessionId()
-        val second = testConfig.sessions.firstOrNull { it != first } ?: return
-        assertTerminalResponsive(first)
-
-        val beforeLoad = readTerminalDebugInfo()
-            ?: throw AssertionError("missing terminal debug info before heavy output")
-        sendTerminalInput("seq 1 120")
-        sendTerminalEnter()
+        waitForTerminalReady()
+        val (first, second) = startHostsViaHarness(count = 2, shell = "/bin/sh")
+        selectSessionTab(first, timeoutMs = 10_000L)
         val loaded = waitForTerminalDebugInfo(timeoutMs = 20_000L) { info ->
-            info.activeSessionId == first &&
-                info.lastFrameSeq > beforeLoad.lastFrameSeq &&
-                info.hash != beforeLoad.hash
-        } ?: throw AssertionError("latest frame did not render before tab switch")
+            info.activeSessionId == first && info.hasControl && info.cursorLine == "${first}\$"
+        } ?: throw AssertionError("first tab never reached the shell prompt")
+
+        sendTerminalInput("seq 1 120; echo TAB_OUTPUT_\$(echo READY)")
+        sendTerminalEnter()
+        waitForTerminalDebugInfo(timeoutMs = 20_000L) { info ->
+            info.activeSessionId == first && info.prevLine == "TAB_OUTPUT_READY" &&
+                info.cursorLine == loaded.cursorLine
+        } ?: throw AssertionError("heavy shell output did not complete")
 
         selectSessionTab(second, timeoutMs = 10_000L)
-        waitUntilNoError(1_000L) { activeSessionId() == second }
-
-        composeRule.runOnIdle {
-            appViewModel().selectSession(first)
-        }
+        selectSessionTab(first, timeoutMs = 10_000L)
         waitForTerminalDebugInfo(timeoutMs = 20_000L) { info ->
-            info.activeSessionId == first &&
-                (info.hash == loaded.hash || info.lastFrameSeq >= loaded.lastFrameSeq)
-        } ?: throw AssertionError("latest frame did not render after tab switch without input")
+            info.activeSessionId == first && !stateForTest().sessionSyncing &&
+                info.prevLine == "TAB_OUTPUT_READY" && info.cursorLine == loaded.cursorLine
+        } ?: throw AssertionError("latest shell output did not render after tab switch without terminal input")
     }
 
     @Test
@@ -5117,15 +5311,16 @@ class EndToEndTest {
         val blockedMessage = "permission blocked wall ${System.currentTimeMillis()}"
         sendWallViaHarness(blockedMessage)
         val app = composeRule.activity.application as LingonApplication
-        var fetchedBlockedEvent = false
+        var blockedEventId: Long? = null
+        val endpoint = testConfig.endpoint
         val blockedPoll = runBlocking {
-            app.wallDeliveryCoordinator.pollOnce(testConfig.endpoint, 100) { since, limit ->
+            app.wallDeliveryCoordinator.pollOnce(endpoint, 100) { since, limit ->
                 app.repository.listWallEvents(sinceId = since, limit = limit).also { page ->
-                    fetchedBlockedEvent = page.events.any { it.message == blockedMessage }
+                    blockedEventId = page.events.singleOrNull { it.message == blockedMessage }?.id
                 }
             }
         }
-        assertTrue("blocked relay message was not fetched", fetchedBlockedEvent)
+        val blockedId = blockedEventId ?: throw AssertionError("blocked relay message was not fetched")
         assertEquals(systems.pkt.lingon.notifications.WallPollStatus.Blocked, blockedPoll.status)
         assertEquals("blocked delivery must retain its cursor", blockedPoll.since, blockedPoll.cursor)
         assertFalse(
@@ -5134,6 +5329,17 @@ class EndToEndTest {
         )
 
         assertTrue("failed to re-enable notifications", setNotificationDeliveryEnabled(true))
+        // The retained cursor must let the old event replay after the grant.
+        waitForWallNotificationBody(blockedMessage, "replayed wall notification")
+        waitUntilDeviceCondition(BACKGROUND_WALL_NOTIFICATION_TIMEOUT_MS, "replayed wall cursor") {
+            runBlocking { app.wallWorkStateStore.loadCursor(endpoint) >= blockedId }
+        }
+        val replayed = wallNotifications().single { wallNotificationFullText(it) == blockedMessage }
+        notificationManager()?.cancelNotification(replayed)
+        waitUntilDeviceCondition(5_000L, "replayed wall notification dismissed") {
+            activeNotifications().none { it.notification.channelId == "lingon_wall" }
+        }
+
         val recoveredMessage = "permission restored wall ${System.currentTimeMillis()}"
         sendWallViaHarness(recoveredMessage)
         waitForWallNotificationBody(
@@ -5142,6 +5348,7 @@ class EndToEndTest {
             clearUnexpectedWallNotifications = false,
         )
         assertNoWallNotificationAutogroupSummary()
+        assertEquals(listOf(recoveredMessage), wallNotifications().map(::wallNotificationFullText))
         val wallNotification = wallNotifications()
             .firstOrNull { wallNotificationFullText(it) == recoveredMessage }
             ?: throw AssertionError("missing lingon_wall notification after restoring permission")
@@ -6206,7 +6413,7 @@ class EndToEndTest {
         return info?.hash ?: 0L
     }
 
-    private fun assertLiveBottomAnchored(label: String) {
+    private fun assertLiveBottomAnchored(label: String, lastOutput: String? = null) {
         val info = readTerminalDebugInfo()
             ?: throw AssertionError("missing terminal debug info for $label")
         var viewport: TerminalViewportState? = null
@@ -6221,6 +6428,13 @@ class EndToEndTest {
                 "camera=${info.cameraOffsetYPx} viewport=${info.viewportHeightPx} cell=${info.scaledCellHeightPx} saved=$viewport $diagnostics",
             info.isLiveBottomAnchored(),
         )
+        if (lastOutput != null) {
+            assertEquals("$label should show the tab's last output", lastOutput, info.prevLine)
+            assertTrue(
+                "$label last output is outside visible rows ${info.visibleStartRow}..${info.visibleEndRowExclusive}",
+                info.cursorY - 1 in info.visibleStartRow until info.visibleEndRowExclusive,
+            )
+        }
     }
 
     private fun assertTerminalViewportAboveQuickKeys(label: String) {
@@ -7299,11 +7513,13 @@ class EndToEndTest {
         shell: String? = null,
         initialLines: Int = 0,
         sessionId: String? = null,
+        imageProbe: Boolean = false,
     ): List<String> {
         val shellQuery = shell?.takeIf { it.isNotBlank() }?.let { "&shell=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
         val initialLinesQuery = if (initialLines > 0) "&initial_lines=$initialLines" else ""
         val identityQuery = sessionId?.let { "&session_id=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
-        val url = URL("${testConfig.endpoint.trimEnd('/')}/__harness/start-host?count=$count&cols=$cols&rows=$rows$shellQuery$initialLinesQuery$identityQuery")
+        val imageQuery = if (imageProbe) "&image_probe=1" else ""
+        val url = URL("${testConfig.endpoint.trimEnd('/')}/__harness/start-host?count=$count&cols=$cols&rows=$rows$shellQuery$initialLinesQuery$identityQuery$imageQuery")
         val connection = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 5_000

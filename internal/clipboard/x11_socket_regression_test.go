@@ -107,7 +107,7 @@ func TestClipboardXQuartzSocketCapture(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, screen := range []string{"", ".1"} {
-			got, err := NewX11(path+screen, authority).Read(ctx)
+			got, err := (&X11{Display: path + screen, Authority: authority}).ReadTarget(ctx, mime)
 			if err != nil || got.MIME != mime || !bytes.Equal(got.Data, img.Data) {
 				t.Fatal("XQuartz socket capture failed", err)
 			}
@@ -128,7 +128,7 @@ func TestClipboardXQuartzSocketPublication(t *testing.T) {
 				_ = owner.Close()
 				t.Fatal("XQuartz socket publication failed", err)
 			}
-			got, err := NewX11(display, authority).Read(ctx)
+			got, err := (&X11{Display: display, Authority: authority}).ReadTarget(ctx, mime)
 			if err != nil || got.MIME != mime || !bytes.Equal(got.Data, img.Data) {
 				_ = owner.Close()
 				t.Fatal("socket publication changed the image", err)

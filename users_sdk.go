@@ -17,17 +17,19 @@ type UserSummary struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// UserCreateOptions configures user creation.
+// UserCreateOptions configures user creation through a relay's loopback user API.
 type UserCreateOptions struct {
 	Endpoint    string
 	AccessToken string
 	Username    string
-	Password    string
-	TLSDir      string
-	Insecure    bool
+	// Password sets the initial password. Leave it empty to generate one.
+	Password string
+	TLSDir   string
+	Insecure bool
 }
 
-// UserCreateResponse contains the created user details.
+// UserCreateResponse contains the new account and its initial credentials.
+// Treat Password, TOTPSecret and TOTPURL as secrets.
 type UserCreateResponse struct {
 	Username   string    `json:"username"`
 	Password   string    `json:"password"`
@@ -36,18 +38,19 @@ type UserCreateResponse struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// UserPasswordResponse contains a password result.
+// UserPasswordResponse contains the new plaintext password.
 type UserPasswordResponse struct {
 	Password string `json:"password"`
 }
 
-// UserTOTPResponse contains TOTP details.
+// UserTOTPResponse contains the new TOTP secret and its provisioning URL.
+// Both fields are credentials.
 type UserTOTPResponse struct {
 	TOTPSecret string `json:"totp_secret"`
 	TOTPURL    string `json:"totp_url"`
 }
 
-// UsersList lists users.
+// UsersList lists accounts through the authenticated loopback user API.
 func UsersList(ctx context.Context, endpoint, accessToken string) ([]UserSummary, error) {
 	return UsersListWithTLSDir(ctx, endpoint, accessToken, "", false)
 }
@@ -82,7 +85,7 @@ func UsersListWithTLSDir(ctx context.Context, endpoint, accessToken, tlsDir stri
 	return out, nil
 }
 
-// UsersAdd creates a new user.
+// UsersAdd creates an account through the authenticated loopback user API.
 func UsersAdd(ctx context.Context, opts UserCreateOptions) (UserCreateResponse, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return UserCreateResponse{}, fmt.Errorf("endpoint is required")
@@ -129,7 +132,7 @@ func UsersAdd(ctx context.Context, opts UserCreateOptions) (UserCreateResponse, 
 	return out, nil
 }
 
-// UsersDelete deletes a user by username.
+// UsersDelete deletes an account and invalidates its relay credentials.
 func UsersDelete(ctx context.Context, endpoint, accessToken, username string) error {
 	return UsersDeleteWithTLSDir(ctx, endpoint, accessToken, username, "", false)
 }
@@ -160,7 +163,8 @@ func UsersDeleteWithTLSDir(ctx context.Context, endpoint, accessToken, username,
 	return nil
 }
 
-// UsersRotateTOTP rotates a user's TOTP secret.
+// UsersRotateTOTP replaces the user's TOTP secret and invalidates existing
+// relay credentials.
 func UsersRotateTOTP(ctx context.Context, endpoint, accessToken, username string) (UserTOTPResponse, error) {
 	return UsersRotateTOTPWithTLSDir(ctx, endpoint, accessToken, username, "", false)
 }
@@ -195,7 +199,8 @@ func UsersRotateTOTPWithTLSDir(ctx context.Context, endpoint, accessToken, usern
 	return out, nil
 }
 
-// UsersChpasswd changes a user's password.
+// UsersChpasswd changes the user's password and invalidates existing relay
+// credentials. An empty password requests a generated one.
 func UsersChpasswd(ctx context.Context, endpoint, accessToken, username, password string) (UserPasswordResponse, error) {
 	return UsersChpasswdWithTLSDir(ctx, endpoint, accessToken, username, password, "", false)
 }

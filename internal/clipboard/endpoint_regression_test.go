@@ -308,6 +308,9 @@ func TestClipboardEndpointTargetsBeforeMIMEIntern(t *testing.T) {
 			if mime != "" {
 				wantCount++
 			}
+			if mime == "image/jpeg" {
+				wantCount++
+			}
 			if len(value) != wantCount*4 {
 				t.Fatalf("TARGETS contains %d atoms, want %d", len(value)/4, wantCount)
 			}

@@ -15,10 +15,11 @@ import (
 	"pkt.systems/lingon/internal/relayclient"
 )
 
-// DefaultAccessRefreshSkew controls how soon we refresh before access expiry.
+// DefaultAccessRefreshSkew is the lead time used to renew an expiring access token.
 const DefaultAccessRefreshSkew = time.Minute
 
-// AuthState holds persisted authentication tokens.
+// AuthState holds a relay endpoint's access and refresh credentials and their
+// expiration times. Both tokens are secrets.
 type AuthState = authstore.State
 
 // LoginOptions contains the inputs for login.
@@ -26,6 +27,7 @@ type LoginOptions struct {
 	Endpoint string
 	Username string
 	Password string
+	// TOTP is the current one-time code as text, including any leading zero.
 	TOTP     string
 	TLSDir   string
 	Insecure bool
@@ -42,6 +44,8 @@ type RefreshOptions struct {
 // LogoutOptions contains the inputs for logout.
 type LogoutOptions struct {
 	Endpoint string
+	// AuthFile can supply missing tokens and is where the endpoint's saved
+	// credentials are removed. Leave it empty for remote-only logout.
 	AuthFile string
 	// RefreshToken overrides the stored refresh token when set.
 	RefreshToken string
@@ -68,7 +72,8 @@ type refreshRequest struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
-// Login authenticates to the relay and returns auth state.
+// Login exchanges a username, password and TOTP code for access and refresh
+// credentials. Use SaveAuth to persist the returned state.
 func Login(ctx context.Context, opts LoginOptions) (AuthState, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return AuthState{}, fmt.Errorf("endpoint is required")
@@ -118,7 +123,8 @@ func Login(ctx context.Context, opts LoginOptions) (AuthState, error) {
 	}, nil
 }
 
-// Refresh uses the refresh token to obtain a new access token.
+// Refresh exchanges a refresh token for renewed credentials without changing
+// any auth file. Use EnsureAccessToken for file-backed refresh.
 func Refresh(ctx context.Context, opts RefreshOptions) (AuthState, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return AuthState{}, fmt.Errorf("endpoint is required")
@@ -164,17 +170,20 @@ func Refresh(ctx context.Context, opts RefreshOptions) (AuthState, error) {
 	}, nil
 }
 
-// LoadAuth loads auth state from disk.
+// LoadAuth reads the only endpoint entry in path. It returns os.ErrNotExist
+// when there are no entries and an error when there are multiple entries.
 func LoadAuth(path string) (AuthState, error) {
 	return authstore.Load(path)
 }
 
-// LoadAuthForEndpoint loads auth state for a specific endpoint from disk.
+// LoadAuthForEndpoint looks up credentials by normalized endpoint. It returns
+// an error matching os.ErrNotExist when the entry or file is absent.
 func LoadAuthForEndpoint(path, endpoint string) (AuthState, error) {
 	return authstore.LoadForEndpoint(path, endpoint)
 }
 
-// SaveAuth saves auth state to disk.
+// SaveAuth replaces the state for its normalized endpoint while preserving
+// other entries in path.
 func SaveAuth(path string, state AuthState) error {
 	return authstore.WithLock(path, func() error {
 		return authstore.Save(path, state)
@@ -188,7 +197,10 @@ func DeleteAuthForEndpoint(path, endpoint string) error {
 	})
 }
 
-// EnsureAccessToken loads auth state and refreshes if needed.
+// EnsureAccessToken loads the selected endpoint from authPath. If the access
+// token is missing or within DefaultAccessRefreshSkew of expiry, it exchanges
+// a valid refresh token and saves the renewed credentials. A locally valid
+// access token is returned without contacting the relay.
 func EnsureAccessToken(ctx context.Context, endpoint, authPath string) (AuthState, error) {
 	return EnsureAccessTokenWithTLSDir(ctx, endpoint, authPath, "")
 }
@@ -207,7 +219,9 @@ func EnsureAccessTokenWithTLSDirInsecure(ctx context.Context, endpoint, authPath
 	return AuthState(state), nil
 }
 
-// Logout logs out the selected endpoint remotely (when possible) and removes local stored auth.
+// Logout tries to revoke the supplied or stored credentials at the relay.
+// With AuthFile set, it also removes the local endpoint entry, even if the
+// revocation request fails. A remote or local failure is returned to the caller.
 func Logout(ctx context.Context, opts LogoutOptions) error {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return fmt.Errorf("endpoint is required")

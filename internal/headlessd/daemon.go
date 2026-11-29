@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 
+	"pkt.systems/lingon/internal/clipboard"
 	"pkt.systems/lingon/internal/clock"
 	"pkt.systems/lingon/internal/config"
 	"pkt.systems/lingon/internal/headless"
@@ -53,6 +54,8 @@ type Options struct {
 	Respawn                 bool
 	Offline                 bool
 	WallInactiveAfterLevels []time.Duration
+	// ExternalClipboard uses the inherited X11 clipboard instead of a private endpoint.
+	ExternalClipboard bool
 
 	Publish         bool
 	PublishControl  bool
@@ -256,6 +259,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	runnerCtx, cancelRunner := context.WithCancel(ctx)
 	defer cancelRunner()
 	runnerReadyCh := make(chan error, 1)
+	clipboardMode := clipboard.EndpointPrivate
+	if d.opts.ExternalClipboard {
+		clipboardMode = clipboard.EndpointExternal
+	}
 	runner := session.New(session.Options{
 		ConfigDir:                   d.opts.ConfigDir,
 		ConfigFile:                  d.opts.ConfigFile,
@@ -285,6 +292,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		Trace:                       d.opts.Trace,
 		Clock:                       d.clock,
 		DisableDesktopNotifications: true,
+		ClipboardMode:               clipboardMode,
 		AllowRemoteResize:           true,
 		OnPublishFrame:              d.handlePublishedFrame,
 		OnPublishStatus:             d.handlePublishStatus,

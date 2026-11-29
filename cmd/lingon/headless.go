@@ -134,6 +134,10 @@ func runHeadlessForeground(cmd *cobra.Command, loader *lingon.Loader, configDir 
 	if err != nil {
 		return err
 	}
+	externalClipboard, err := cmd.Flags().GetBool("external-clipboard")
+	if err != nil {
+		return err
+	}
 	shellPath, err := cmd.Flags().GetString("shell")
 	if err != nil {
 		return err
@@ -217,6 +221,7 @@ func runHeadlessForeground(cmd *cobra.Command, loader *lingon.Loader, configDir 
 		Respawn:                 respawnValue,
 		Offline:                 relay.Offline,
 		WallInactiveAfterLevels: wallInactiveAfterLevels,
+		ExternalClipboard:       externalClipboard,
 		Publish:                 relay.Endpoint != "",
 		PublishControl:          true,
 		HostnameOnly:            hostnameOnlyValue,

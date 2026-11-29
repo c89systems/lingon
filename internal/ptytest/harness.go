@@ -474,6 +474,7 @@ type HostOptions struct {
 	OnPTYRead         func([]byte)
 	// OnPublishFrame observes frames before transport queueing.
 	OnPublishFrame              func(*protocolpb.Frame)
+	OnPublishWall               func(*protocolpb.Wall)
 	OnPublishStatus             func(session.PublishStatus)
 	DisableRaw                  bool
 	DisablePublish              bool
@@ -563,6 +564,7 @@ func (h *Harness) StartHost(opts HostOptions) *PTYSession {
 		HeadlessExecutable:          opts.HeadlessExecutable,
 		AllowRemoteResize:           opts.AllowRemoteResize,
 		OnPublishFrame:              opts.OnPublishFrame,
+		OnPublishWall:               opts.OnPublishWall,
 		ClipboardReader:             opts.ClipboardReader,
 		Endpoint:                    h.endpoint,
 		Token:                       token,
@@ -622,6 +624,8 @@ func geometryRows(size *terminal.WindowSize) int {
 
 // AttachOptions configures a PTY-backed attach client.
 type AttachOptions struct {
+	// WrapOutput injects output behavior on this test's owned PTY only.
+	WrapOutput func(io.Writer) io.Writer
 	// OnFrame observes incoming frames before handling, for ordered test barriers.
 	OnFrame func(*protocolpb.Frame)
 	// Geometry overrides logical startup dimensions without resizing the owned outer PTY.
@@ -736,6 +740,9 @@ func (h *Harness) StartAttach(opts AttachOptions) *PTYSession {
 		NoHostTimeout:               opts.NoHostTimeout,
 		UnixSocket:                  opts.UnixSocket,
 	}
+	if opts.WrapOutput != nil {
+		client.Stdout = opts.WrapOutput(client.Stdout)
+	}
 	if endpoint := strings.TrimSpace(opts.Endpoint); endpoint != "" {
 		client.Endpoint = endpoint
 	}
@@ -770,6 +777,8 @@ func (h *Harness) StartAttach(opts AttachOptions) *PTYSession {
 
 // MultiAttachOptions configures a PTY-backed multi-session attach client.
 type MultiAttachOptions struct {
+	// WrapOutput injects output behavior on this test's owned PTY only.
+	WrapOutput func(io.Writer) io.Writer
 	// Logger observes client events without changing process-wide logging.
 	Logger pslog.Logger
 	// Geometry overrides logical startup dimensions without resizing the owned outer PTY.
@@ -898,6 +907,9 @@ func (h *Harness) StartMultiAttach(opts MultiAttachOptions) *PTYSession {
 		ReconnectJitter:             func(time.Duration) time.Duration { return 0 },
 		InactiveTTL:                 opts.InactiveTTL,
 		RefreshInterval:             opts.RefreshInterval,
+	}
+	if opts.WrapOutput != nil {
+		client.Stdout = opts.WrapOutput(client.Stdout)
 	}
 	requestControl := true
 	if opts.RequestControl != nil {

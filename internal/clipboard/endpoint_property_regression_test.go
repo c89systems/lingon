@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -122,7 +123,11 @@ func TestClipboardEndpointAtomNameDiscovery(t *testing.T) {
 				}
 				names = append(names, name.AtomName())
 			}
-			if len(names) != 2 || names[0] != "TARGETS" || names[1] != mime {
+			want := []string{"TARGETS", mime}
+			if mime == "image/jpeg" {
+				want = append(want, "image/png")
+			}
+			if !slices.Equal(names, want) {
 				t.Fatalf("bad discovery names: %q", names)
 			}
 			for _, name := range []string{"ATOM", "STRING", "CLIPBOARD", "CUSTOM_PADDED_NAME", "UTF8_🍒"} {

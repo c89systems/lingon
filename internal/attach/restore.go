@@ -37,7 +37,7 @@ func (c *Client) restoreState() *terminal.WindowRestore {
 
 // restoreTerminalLocked restores the selected grid once per activation. Ordinary
 // frames do not fight user resizing. renderMu serializes window requests with frames.
-func (c *Client) restoreTerminalLocked(snap *protocolpb.Snapshot) {
+func (c *Client) restoreTerminalLocked(ctx context.Context, snap *protocolpb.Snapshot) {
 	if c.isEmbedded() {
 		return
 	}
@@ -80,7 +80,7 @@ func (c *Client) restoreTerminalLocked(snap *protocolpb.Snapshot) {
 	}
 	request := restoreRequest{cols, rows, localCols, localRows}
 	c.restoreRequest = request
-	if err := writeAll(c.clock(), c.stdoutWriter(), terminal.WindowResizeSequence(target)); err != nil {
+	if err := writeAll(ctx, c.clock(), c.stdoutWriter(), terminal.WindowResizeSequence(target)); err != nil {
 		return
 	}
 	c.WindowRestore.Requested(target)

@@ -1,5 +1,9 @@
 package systems.pkt.lingon.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import systems.pkt.lingon.data.relay.readClipboardImage
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -68,7 +72,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.app.Activity
 import android.content.ActivityNotFoundException
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -141,6 +144,20 @@ fun TerminalScreen(
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     var requestInputFocus by remember { mutableStateOf<(() -> Unit)?>(null) }
     var requestInputBlur by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val imagePicker = rememberLauncherForActivityResult(remember { ClipboardImagePicker() }) { uri ->
+        if (uri == null) viewModel.finishImagePick(null)
+        else viewModel.finishImagePick { readClipboardImage(context.contentResolver, uri) }
+        requestInputFocus?.invoke()
+    }
+    val pickImage: () -> Unit = {
+        if (viewModel.beginImagePick()) {
+            try {
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            } catch (err: ActivityNotFoundException) {
+                viewModel.finishImagePick { throw IllegalStateException("Photo picker unavailable", err) }
+            }
+        }
+    }
     var inputReadyNonce by remember { mutableStateOf(0) }
     var imeRestoreInProgress by remember { mutableStateOf(false) }
     var userImeDismissInProgress by remember { mutableStateOf(false) }
@@ -284,9 +301,7 @@ fun TerminalScreen(
             ).forEach { fnInput ->
                 when (fnInput) {
                     FnInput.Copy -> {
-                        activeGridView?.selectedText()?.takeIf { it.isNotEmpty() }?.let { copied ->
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("Lingon terminal", copied))
-                        }
+                        activeGridView?.copySelectedText()
                     }
                     FnInput.Paste -> {
                         val pasted = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
@@ -472,6 +487,7 @@ fun TerminalScreen(
                     onSendKey = ::sendTextFromSoftInput,
                     onSendShiftedKey = ::sendShiftedNavigationKey,
                     onSendFunctionKey = ::sendFnFunctionKey,
+                    onPickImage = pickImage,
                     onSendBytes = ::sendBytesFromSoftInput,
                     onUserDismissIme = handleUserDismissIme,
                     onInputReady = { requestFocus ->
@@ -556,6 +572,7 @@ fun TerminalScreen(
                     onSendKey = ::sendTextFromSoftInput,
                     onSendShiftedKey = ::sendShiftedNavigationKey,
                     onSendFunctionKey = ::sendFnFunctionKey,
+                    onPickImage = pickImage,
                     onSendBytes = ::sendBytesFromSoftInput,
                     onUserDismissIme = handleUserDismissIme,
                     onInputReady = { requestFocus ->
@@ -732,6 +749,7 @@ private fun TerminalPanel(
     onSendKey: (String) -> Unit,
     onSendShiftedKey: (String) -> Unit,
     onSendFunctionKey: (Int) -> Unit,
+    onPickImage: () -> Unit,
     onSendBytes: (ByteArray) -> Unit,
     onUserDismissIme: () -> Unit,
     onInputReady: ((() -> Unit) -> Unit),
@@ -819,6 +837,11 @@ private fun TerminalPanel(
                         keyedTerminalGridView = view
                         onGridViewReady(view)
                         view.setSelectionMode(selectionMode)
+                        view.setOnSelectionPaste(
+                            if (state.canSendInput && state.connectionState == ConnectionState.Connected && !state.requiresAppUnlock) {
+                                viewModel::sendRawInput
+                            } else null,
+                        )
                         viewportCacheKey?.let { activeViewportKey ->
                             val alreadyRestored =
                                 restoredSessionId == activeViewportKey &&
@@ -986,6 +1009,8 @@ private fun TerminalPanel(
                         focusInput()
                         onSendFunctionKey(index)
                     },
+                    onPickImage = onPickImage,
+                    imageEnabled = !state.imagePickerOpen && !state.imageUploadInProgress,
                     onSendBytes = { bytes ->
                         focusInput()
                         onSendBytes(bytes)
@@ -1011,6 +1036,8 @@ private fun QuickKeysRow(
     onSendKey: (String) -> Unit,
     onSendShiftedKey: (String) -> Unit,
     onSendFunctionKey: (Int) -> Unit,
+    onPickImage: () -> Unit,
+    imageEnabled: Boolean,
     onSendBytes: (ByteArray) -> Unit,
 ) {
     val keyHeight = when {
@@ -1045,6 +1072,7 @@ private fun QuickKeysRow(
     } else {
         QuickKeySpec("CTRL", active = ctrlActive) { onToggleCtrl() }
     }
+    fun imageKey() = QuickKeySpec("IMG", enabled = imageEnabled) { onPickImage() }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1057,6 +1085,7 @@ private fun QuickKeysRow(
                     QuickKeySpec("TAB") { onSendKey("\t") },
                     ctrlKey(),
                     QuickKeySpec(if (altMode == AltButtonMode.Fn) "FN" else "ALT", active = altMode != AltButtonMode.Off) { onToggleAlt() },
+                ) + (if (altMode == AltButtonMode.Fn) listOf(imageKey()) else emptyList()) + listOf(
                     navigationKey("←", "\u001b[D"),
                     navigationKey("↓", "\u001b[B"),
                     navigationKey("↑", "\u001b[A"),
@@ -1073,7 +1102,8 @@ private fun QuickKeysRow(
                     QuickKeySpec("ESC") { onSendBytes(byteArrayOf(0x1b)) },
                     if (altMode == AltButtonMode.Fn) QuickKeySpec("SHFT", active = fnShiftActive) { onToggleFnShift() }
                     else QuickKeySpec("/") { onSendKey("/") },
-                    QuickKeySpec("-") { onSendKey("-") },
+                    if (altMode == AltButtonMode.Fn) imageKey()
+                    else QuickKeySpec("-") { onSendKey("-") },
                     navigationKey("HOME", "\u001b[H"),
                     navigationKey("↑", "\u001b[A"),
                     navigationKey("END", "\u001b[F"),

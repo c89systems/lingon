@@ -88,7 +88,7 @@ func (h *Host) Run(ctx context.Context) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	endpoint, err := clipboard.NewEndpoint(runCtx, os.Getenv("DISPLAY"), os.Getenv("XAUTHORITY"))
+	endpoint, err := clipboard.NewEndpointFromEnv(runCtx, clipboard.EndpointInherit)
 	if err != nil {
 		return fmt.Errorf("start clipboard endpoint: %w", err)
 	}

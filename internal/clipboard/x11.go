@@ -40,6 +40,18 @@ func NewX11(display, authority string) Backend { return &X11{Display: display, A
 
 // Read prefers PNG, then JPEG, and preserves the original encoded bytes.
 func (x *X11) Read(ctx context.Context) (Image, error) {
+	return x.readTargets(ctx, "image/png", "image/jpeg")
+}
+
+// ReadTarget requests one explicit format without falling back to another.
+func (x *X11) ReadTarget(ctx context.Context, mime string) (Image, error) {
+	if mime != "image/png" && mime != "image/jpeg" {
+		return Image{}, fmt.Errorf("unsupported X11 image target %q", mime)
+	}
+	return x.readTargets(ctx, mime)
+}
+
+func (x *X11) readTargets(ctx context.Context, targets ...string) (Image, error) {
 	if x.Display == "" {
 		return Image{}, nil
 	}
@@ -57,7 +69,7 @@ func (x *X11) Read(ctx context.Context) (Image, error) {
 	if owner.SelectionOwner() == 0 {
 		return Image{}, nil
 	}
-	for _, mime := range []string{"image/png", "image/jpeg"} {
+	for _, mime := range targets {
 		prop := c.atoms["LINGON_CLIPBOARD"]
 		target := c.atoms[mime]
 		if err := c.send(x11.ConvertSelection(c.win, c.atoms["CLIPBOARD"], target, prop, 0)); err != nil {
@@ -95,7 +107,8 @@ func (x *X11) Read(ctx context.Context) (Image, error) {
 // Set synchronously acquires and confirms selection ownership before returning.
 // The connection remains alive until replacement, selection loss, or Close.
 func (x *X11) Set(ctx context.Context, img Image) error {
-	if err := img.Validate(); err != nil {
+	selection, err := prepareSelectionImage(ctx, img)
+	if err != nil {
 		return err
 	}
 	x.mu.Lock()
@@ -131,8 +144,7 @@ func (x *X11) Set(ctx context.Context, img Image) error {
 	if old != nil {
 		_ = old.Close()
 	}
-	owned := Image{MIME: img.MIME, Data: append([]byte(nil), img.Data...)}
-	go c.serveSelection(owned)
+	go c.serveSelection(selection)
 	return nil
 }
 

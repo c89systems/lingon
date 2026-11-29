@@ -66,7 +66,7 @@ func TestClipboardTCPAuthorityPublication(t *testing.T) {
 		if err := owner.Set(ctx, img); err != nil {
 			t.Fatal("unrelated local cookie masked TCP publication credential", err)
 		}
-		got, err := NewX11(display, authority).Read(ctx)
+		got, err := (&X11{Display: display, Authority: authority}).ReadTarget(ctx, mime)
 		if err != nil || got.MIME != mime || !bytes.Equal(got.Data, img.Data) {
 			t.Fatal("authenticated publication changed image", err)
 		}

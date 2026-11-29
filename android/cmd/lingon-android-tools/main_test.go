@@ -131,6 +131,7 @@ func TestRunConfigEnv(t *testing.T) {
 	out := stdout.String()
 	for _, want := range []string{
 		"ENDPOINT='https://127.0.0.1:12345/v1'",
+		"DEVICE_ENDPOINT='https://10.0.2.2:12345/v1'",
 		"PORT='12345'",
 		"USERNAME='alice'",
 		"PASSWORD='secret'",

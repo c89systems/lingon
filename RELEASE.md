@@ -90,6 +90,7 @@ The installed AndroidJUnitRunner executes through native adb instrumentation,
 without live Gradle/UTP JVMs. Its result parser rejects crashes, incomplete or
 duplicate results, failures and unauthorized skips, and retains raw protocol,
 per-batch JUnit XML and the matching harness trace before any harness restart can replace it.
+The owned emulator reaches the loopback relay through its `10.0.2.2` gateway.
 The emulator
 uses `-lowram -memory 1024 -cores 2`; startup verifies its actual generated
 hardware configuration, because ordinary RAM settings are otherwise enlarged
@@ -147,8 +148,9 @@ Local `make android-release` and `make android-install-release` also support
 development trees. An untagged or dirty tree gets a `-dev.g<revision>` version
 name (plus `.dirty` when applicable) and reuses the newest reachable lightweight
 release tag's Android code. This permits local updates of that release without
-choosing a new stable version. It does not establish a release identity for
-publication; official artifacts still use the explicitly selected release.
+choosing a new stable version. Without a reachable release tag, the development
+name starts with `v0.0.0-dev.g` and the code is `1`. Official artifacts use the
+explicitly selected release version.
 
 After tagging, the command cleans release-owned outputs and the Android build,
 runs the entire proof once, and builds/verifies the final matrix once. Every
@@ -198,10 +200,9 @@ cache paths, local file URLs and instrumentation leaks fail verification.
 
 Android release identity is passed through Gradle properties, not edits to
 `build.gradle.kts`. Publication verifies the actual APK package name, version
-name/code and signer. Developer `make android-release` remains a local APK build;
-its version name and code come together from the lifecycle's exact lightweight
-tag policy (`v0.0.0` and code `1` for an untagged local rehearsal). To install a
-verified release without rebuilding, use:
+name/code and signer. For local `make android-release` builds, see the
+[development version rules](#release-preparation). To install a verified
+release without rebuilding, use:
 
 ```sh
 make android-install-release APK="$PWD/dist/v1.2.3/lingon-1.2.3-android.apk" ADB_SERIAL=PHONE

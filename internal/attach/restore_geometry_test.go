@@ -38,17 +38,17 @@ func TestRestoreGeometryWaitsForRemoteGridAndDoesNotLeakToOtherTabs(t *testing.T
 	if err := b.applyGeometry(t.Context()); err != nil {
 		t.Fatal("pending startup geometry leaked into another tab", err)
 	}
-	b.restoreTerminalLocked(mvu.BlankSnapshot(95, 28))
+	b.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(95, 28))
 	if other.String() != "\x1b[8;28;95t" {
 		t.Fatal("pending startup geometry blocked the other session")
 	}
 	for _, size := range []terminal.WindowSize{{Cols: 90, Rows: 30}, {Cols: 99, Rows: 50}} {
-		c.restoreTerminalLocked(mvu.BlankSnapshot(size.Cols, size.Rows))
+		c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(size.Cols, size.Rows))
 		if output.Len() != 0 {
 			t.Fatal("window restored before remote acknowledged startup geometry")
 		}
 	}
-	c.restoreTerminalLocked(mvu.BlankSnapshot(100, 50))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(100, 50))
 	if output.String() != "\x1b[8;50;100t" {
 		t.Fatalf("acknowledged geometry not restored: %q", output.String())
 	}
@@ -58,14 +58,14 @@ func TestRestoreGeometryWaitsForRemoteGridAndDoesNotLeakToOtherTabs(t *testing.T
 	if err := b.applyGeometry(t.Context()); err != nil {
 		t.Fatal("startup geometry leaked into another tab", err)
 	}
-	b.restoreTerminalLocked(mvu.BlankSnapshot(95, 28))
+	b.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(95, 28))
 	if other.String() != "\x1b[8;28;95t" {
 		t.Fatal("other session lost its dimensions")
 	}
 	c.SetStdout(io.Discard)
 	c.SetStdout(&output)
 	output.Reset()
-	c.restoreTerminalLocked(mvu.BlankSnapshot(88, 26))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(88, 26))
 	if output.String() != "\x1b[8;26;88t" {
 		t.Fatal("returning to original tab reapplied startup geometry")
 	}
@@ -84,7 +84,7 @@ func TestRestoreGeometryDenialRestoresActualRemoteSize(t *testing.T) {
 	if err := c.applyGeometry(t.Context()); err != nil {
 		t.Fatal("read-only startup attempted a resize", err)
 	}
-	c.restoreTerminalLocked(mvu.BlankSnapshot(90, 30))
+	c.restoreTerminalLocked(t.Context(), mvu.BlankSnapshot(90, 30))
 	if output.String() != "\x1b[8;30;90t" {
 		t.Fatal("rejected geometry replaced the actual remote size")
 	}

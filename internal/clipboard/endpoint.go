@@ -26,6 +26,41 @@ type Endpoint struct {
 	Display   string
 	Authority string
 	selection Selection
+	private   bool
+}
+
+const (
+	privateDisplayEnv   = "__LINGON__CLIPBOARD_DISPLAY"
+	privateAuthorityEnv = "__LINGON__CLIPBOARD_AUTHORITY"
+)
+
+// EndpointMode determines how a session selects its X11 clipboard.
+type EndpointMode uint8
+
+const (
+	// EndpointInherit uses an external display when present.
+	EndpointInherit EndpointMode = iota
+	// EndpointPrivate creates an independent clipboard for the session.
+	EndpointPrivate
+	// EndpointExternal requires an inherited external display.
+	EndpointExternal
+)
+
+// NewEndpointFromEnv prepares a session clipboard according to its mode.
+func NewEndpointFromEnv(ctx context.Context, mode EndpointMode) (*Endpoint, error) {
+	if mode == EndpointPrivate {
+		return NewEndpoint(ctx, "", "")
+	}
+	display, authority := os.Getenv("DISPLAY"), os.Getenv("XAUTHORITY")
+	// Match both markers so a change to the display or authority can select an
+	// external server. A parent's private server cannot publish for its child.
+	if display != "" && authority != "" && display == os.Getenv(privateDisplayEnv) && authority == os.Getenv(privateAuthorityEnv) {
+		display, authority = "", ""
+	}
+	if mode == EndpointExternal && display == "" {
+		return nil, fmt.Errorf("external clipboard requires DISPLAY to name an external X11 server")
+	}
+	return NewEndpoint(ctx, display, authority)
 }
 
 // NewEndpoint prepares the clipboard environment before starting a child shell.
@@ -37,7 +72,7 @@ func NewEndpoint(ctx context.Context, display, authority string) (*Endpoint, err
 	if err != nil {
 		return nil, err
 	}
-	return &Endpoint{Display: s.display, Authority: s.authority, selection: s}, nil
+	return &Endpoint{Display: s.display, Authority: s.authority, selection: s, private: true}, nil
 }
 
 // Env supplies the endpoint to a child without turning an unset inherited
@@ -47,6 +82,11 @@ func (e *Endpoint) Env(environ []string) []string {
 	if e.Authority != "" {
 		environ = append(environ, "XAUTHORITY="+e.Authority)
 	}
+	display, authority := "", ""
+	if e.private {
+		display, authority = e.Display, e.Authority
+	}
+	environ = append(environ, privateDisplayEnv+"="+display, privateAuthorityEnv+"="+authority)
 	return environ
 }
 
@@ -58,7 +98,7 @@ func (e *Endpoint) Close() error { return e.selection.Close() }
 
 type clipboardServer struct {
 	mu                            sync.Mutex
-	image                         Image
+	image                         selectionImage
 	listener                      net.Listener
 	connections                   map[net.Conn]struct{}
 	closed                        bool
@@ -124,10 +164,8 @@ func newServer(ctx context.Context) (*clipboardServer, error) {
 }
 
 func (s *clipboardServer) Set(ctx context.Context, img Image) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := img.Validate(); err != nil {
+	selection, err := prepareSelectionImage(ctx, img)
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -138,7 +176,7 @@ func (s *clipboardServer) Set(ctx context.Context, img Image) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.image = Image{MIME: img.MIME, Data: append([]byte(nil), img.Data...)}
+	s.image = selection
 	return nil
 }
 
@@ -146,7 +184,7 @@ func (s *clipboardServer) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		s.image = Image{}
+		s.image = selectionImage{}
 		_ = s.listener.Close()
 		for c := range s.connections {
 			_ = c.Close()
@@ -482,16 +520,15 @@ func (s *clipboardServer) serve(c net.Conn) {
 			var value property
 			if u32(8) != atoms["CLIPBOARD"] {
 				prop = 0
-			} else if target == atoms[captured.MIME] && len(captured.Data) > 0 {
-				value = property{typ: target, format: 8, data: captured.Data}
 			} else if target == atoms["TARGETS"] {
-				data := make([]byte, 4)
-				order.PutUint32(data, atoms["TARGETS"])
-				if len(captured.Data) > 0 {
-					data = append(data, 0, 0, 0, 0)
-					order.PutUint32(data[4:], atoms[captured.MIME])
+				targets := captured.targets(atoms)
+				data := make([]byte, 4*len(targets))
+				for i, atom := range targets {
+					order.PutUint32(data[i*4:], atom)
 				}
 				value = property{typ: 4, format: 32, data: data}
+			} else if data := captured.dataFor(target, atoms); len(data) != 0 {
+				value = property{typ: target, format: 8, data: data}
 			} else {
 				prop = 0
 			}

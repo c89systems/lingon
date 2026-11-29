@@ -1,5 +1,7 @@
 package systems.pkt.lingon.terminal
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -53,6 +55,171 @@ class TerminalSelectionScrollInstrumentedTest {
         if (lift) event(view, MotionEvent.ACTION_UP, listOf(w * 4.5f to h * 0.5f), time + 32)
         assertEquals("row00", view.selectedText())
     }
+
+    @Test
+    fun handlesMoveOneEndpointAtATimeEvenForAPreciseDrag() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val view = view(snapshot())
+            fun render(): Bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                .also { view.draw(Canvas(it)) }
+            val before = render()
+            select(view)
+            val after = render()
+            try {
+                for (edge in SelectionHandle.entries) {
+                    val bounds = requireNotNull(view.getSelectionHandleBoundsForTesting(edge))
+                    assertTrue("missing rendered $edge handle", (bounds.top until bounds.bottom).any { y ->
+                        (bounds.left until bounds.right).any { x -> before.getPixel(x, y) != after.getPixel(x, y) }
+                    })
+                }
+            } finally {
+                before.recycle()
+                after.recycle()
+            }
+            val w = view.getScaledCellWidthForTesting()
+            fun drag(edge: SelectionHandle, deltaCols: Float) {
+                val handle = requireNotNull(view.getSelectionHandleBoundsForTesting(edge))
+                val x = handle.exactCenterX()
+                val y = handle.exactCenterY()
+                val time = SystemClock.uptimeMillis()
+                event(view, MotionEvent.ACTION_DOWN, listOf(x to y), time)
+                event(view, MotionEvent.ACTION_MOVE, listOf(x + w * deltaCols to y), time + 16)
+                event(view, MotionEvent.ACTION_UP, listOf(x + w * deltaCols to y), time + 32)
+            }
+            drag(SelectionHandle.Start, 2f)
+            assertEquals("w00", view.selectedText())
+            drag(SelectionHandle.End, -1f)
+            assertEquals("w0", view.selectedText())
+            view.setSelectionMode(false)
+            assertEquals(null, view.getSelectionHandleBoundsForTesting(SelectionHandle.Start))
+            assertEquals(null, view.getSelectionHandleBoundsForTesting(SelectionHandle.End))
+        }
+    }
+
+    @Test
+    fun startHandleReachesFirstColumnWithoutLeavingViewport() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val text = "0123456789abcdefghij"
+            val snap = snapshot()
+            text.forEachIndexed { col, ch -> snap.runes[col] = ch.code }
+            val view = view(snap)
+            view.update(snap, 14, 8, TerminalPalette(Color.White, Color.Black), 2,
+                snap.cols, snap.rows, true, DefaultTerminalZoom, 0, 0, false, false)
+            val w = view.getScaledCellWidthForTesting()
+            val y = view.getScaledCellHeightForTesting() / 2f
+            val start = w * 10.5f to y
+            val end = w * 19.5f to y
+            val time = SystemClock.uptimeMillis()
+            event(view, MotionEvent.ACTION_DOWN, listOf(start), time)
+            event(view, MotionEvent.ACTION_MOVE, listOf(end), time + 16)
+            event(view, MotionEvent.ACTION_UP, listOf(end), time + 32)
+            assertEquals("abcdefghij", view.selectedText())
+
+            val handle = requireNotNull(view.getSelectionHandleBoundsForTesting(SelectionHandle.Start))
+            val grab = handle.left + handle.width() / 4f to handle.exactCenterY()
+            val leftEdge = w / 4f to grab.second
+            event(view, MotionEvent.ACTION_DOWN, listOf(grab), time + 48)
+            event(view, MotionEvent.ACTION_UP, listOf(grab), time + 64)
+            assertEquals("grabbing the handle must preserve the selection", "abcdefghij", view.selectedText())
+
+            event(view, MotionEvent.ACTION_DOWN, listOf(grab), time + 80)
+            event(view, MotionEvent.ACTION_MOVE, listOf(leftEdge), time + 96)
+            assertEquals("the drag must include column zero with the end held fixed", text, view.selectedText())
+            event(view, MotionEvent.ACTION_UP, listOf(leftEdge), time + 112)
+            assertEquals(text, view.selectedText())
+        }
+    }
+
+    @Test
+    fun aboveTextHandleReachesFirstRowWithoutLeavingViewport() {
+        verifyHandleReachesVerticalEdge(SelectionHandle.Start)
+    }
+
+    @Test
+    fun belowTextHandleReachesLastRowWithoutLeavingViewport() {
+        verifyHandleReachesVerticalEdge(SelectionHandle.End)
+    }
+
+    private fun verifyHandleReachesVerticalEdge(edge: SelectionHandle) {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val snap = snapshot(60)
+            val view = view(snap)
+            val clock = TestCoroutineScheduler()
+            view.selectionScrollDispatcher = StandardTestDispatcher(clock)
+            // Fit 30 rows at a time so each row is shorter than a handle and
+            // the camera can sit at either end of the 60-row buffer.
+            view.update(snap, 14, 8, TerminalPalette(Color.White, Color.Black), 2,
+                snap.cols, 30, true, DefaultTerminalZoom, 0, 0, false, false)
+            val top = edge == SelectionHandle.Start
+            view.restoreViewportState(view.captureViewportState().copy(
+                cameraOffsetYPx = 0f,
+                mode = if (top) TerminalViewportMode.Manual else TerminalViewportMode.LiveBottom,
+            ))
+            val w = view.getScaledCellWidthForTesting()
+            val h = view.getScaledCellHeightForTesting()
+            val height = view.getViewportHeightForTesting().toFloat()
+            val offset = view.getCameraOffsetYForTesting()
+            assertEquals(if (top) 0f else snap.rows * h - height, offset, 0.01f)
+
+            val initialY = if (top) height - 2 * h else 2 * h
+            val row = ((initialY + offset) / h).toInt()
+            val y = (row + 0.5f) * h - offset
+            val start = w * 0.5f to y
+            val end = w * 4.5f to y
+            val time = SystemClock.uptimeMillis()
+            event(view, MotionEvent.ACTION_DOWN, listOf(start), time)
+            event(view, MotionEvent.ACTION_MOVE, listOf(end), time + 16)
+            event(view, MotionEvent.ACTION_UP, listOf(end), time + 32)
+            assertEquals("row%02d".format(row), view.selectedText())
+
+            val handle = requireNotNull(view.getSelectionHandleBoundsForTesting(edge))
+            val grab = handle.exactCenterX() to handle.exactCenterY()
+            assertTrue("the handle must sit far enough from the row to block a fixed offset",
+                if (top) y - grab.second > h else grab.second - y > h)
+            val limit = grab.first to if (top) 0.5f else height - 1f
+            val expectedRows = if (top) 0..row else row until snap.rows
+            val expected = expectedRows.joinToString("\n") { "row%02d".format(it) }
+            event(view, MotionEvent.ACTION_DOWN, listOf(grab), time + 48)
+            event(view, MotionEvent.ACTION_MOVE, listOf(limit), time + 64)
+            clock.runCurrent()
+            clock.advanceTimeBy(3 * TerminalSelectionAutoScroll.IntervalMs)
+            clock.runCurrent()
+            val duringDrag = view.selectedText()
+            event(view, MotionEvent.ACTION_UP, listOf(limit), time + 80)
+            assertEquals("the camera must stay at the buffer limit", offset, view.getCameraOffsetYForTesting(), 0.01f)
+            assertEquals("the drag must reach the buffer edge and keep the other endpoint fixed", expected, duringDrag)
+            assertEquals(expected, view.selectedText())
+        }
+    }
+
+    @Test
+    fun handleDragScrollsBeyondViewportAndKeepsTheOtherEndpoint() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val view = view(snapshot())
+            val clock = TestCoroutineScheduler()
+            view.selectionScrollDispatcher = StandardTestDispatcher(clock)
+            select(view)
+            val handle = requireNotNull(view.getSelectionHandleBoundsForTesting(SelectionHandle.End))
+            val x = handle.exactCenterX()
+            val y = handle.exactCenterY()
+            val visibleRows = view.getVisibleEndRowExclusive()
+            val time = SystemClock.uptimeMillis()
+            event(view, MotionEvent.ACTION_DOWN, listOf(x to y), time)
+            event(view, MotionEvent.ACTION_MOVE, listOf(x to 159f), time + 16)
+            clock.runCurrent()
+            clock.advanceTimeBy(12 * TerminalSelectionAutoScroll.IntervalMs + 1)
+            clock.runCurrent()
+            event(view, MotionEvent.ACTION_UP, listOf(x to 159f), time + 32)
+            val selected = requireNotNull(view.selectedText())
+            assertTrue(selected.startsWith("row00\n"))
+            assertTrue(selected.lines().size > visibleRows)
+            assertEquals(null, view.getSelectionHandleBoundsForTesting(SelectionHandle.Start))
+            val offset = view.getCameraOffsetYForTesting()
+            clock.advanceTimeBy(10_000)
+            assertEquals(offset, view.getCameraOffsetYForTesting(), 0f)
+        }
+    }
+
     @Test
     fun secondFingerDuringSelectionPreservesNewRangeAndCancellation() {
         InstrumentationRegistry.getInstrumentation().runOnMainSync {

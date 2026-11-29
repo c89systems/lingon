@@ -29,6 +29,11 @@ func TestFolderLocalAndRelayCreationCLI(t *testing.T) {
 				if err := os.Mkdir(destination, 0700); err != nil {
 					t.Fatal(err)
 				}
+				for _, name := range []string{"alpha/deep", "beta"} {
+					if err := os.MkdirAll(filepath.Join(destination, name), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
 				shell := fixedPromptEmitRowsBash(t)
 				if transport == "relay" {
 					caller, err := os.Getwd()
@@ -90,6 +95,17 @@ func TestFolderLocalAndRelayCreationCLI(t *testing.T) {
 				field(viewer, base+"/")
 				viewer.Send("new\t")
 				field(viewer, destination+"/")
+				viewer.Send("\x06")
+				field(viewer, destination+"/alpha/")
+				for _, name := range []string{"alpha", "beta", "alpha"} {
+					viewer.Send("\t")
+					field(viewer, destination+"/"+name+"/")
+				}
+				viewer.Send("\x1b[C")
+				field(viewer, destination+"/alpha/deep/")
+				// Save the entered parent while its first child is only a preview.
+				viewer.Send("\x17")
+				field(viewer, destination+"/alpha/")
 				// Immediate following input is ordered after the save acknowledgement.
 				viewer.Send("\rprintf 'PARENT:%s\\n' \"$PWD\"\r")
 				wait(viewer, func(s ptytest.Screen) bool { return s.Contains("PARENT:" + base) })

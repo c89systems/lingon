@@ -55,7 +55,11 @@ func TestClipboardPTYHelper(t *testing.T) {
 				continue
 			}
 		}
-		img, err := clipboard.NewX11(os.Getenv("DISPLAY"), os.Getenv("XAUTHORITY")).Read(ctx)
+		reader := &clipboard.X11{Display: os.Getenv("DISPLAY"), Authority: os.Getenv("XAUTHORITY")}
+		img, err := reader.ReadTarget(ctx, "image/jpeg")
+		if err == nil && len(img.Data) == 0 {
+			img, err = reader.ReadTarget(ctx, "image/png")
+		}
 		if finishRead != nil {
 			if shutdownErr := finishRead(); shutdownErr != nil {
 				err = shutdownErr
@@ -125,8 +129,14 @@ func TestClipboardThroughOwnedTMUX(t *testing.T) {
 	if err := source.Set(ctx, img); err != nil {
 		t.Fatal(err)
 	}
+	// This X11 source now advertises both formats. Attach prefers PNG when
+	// present, just as it does with a desktop clipboard offering both.
+	preferred, err := clipboard.NewX11(source.Display, source.Authority).Read(ctx)
+	if err != nil || preferred.MIME != "image/png" {
+		t.Fatalf("could not read preferred source image: MIME %q, error %v", preferred.MIME, err)
+	}
 	terminal.SendBytes([]byte{0x16})
-	waitClipboardScreen(t, ctx, terminal, fmt.Sprintf("IMAGE:%x image/jpeg", sha256.Sum256(img.Data)))
+	waitClipboardScreen(t, ctx, terminal, fmt.Sprintf("IMAGE:%x image/png", sha256.Sum256(preferred.Data)))
 	terminal.Send("q")
 	waitClipboardScreen(t, ctx, terminal, "KEY:71")
 }
@@ -210,8 +220,12 @@ func TestClipboardTerminalToHeadlessPTY(t *testing.T) {
 				if err := source.Set(ctx, img); err != nil {
 					t.Fatal(err)
 				}
+				preferred, err := reader.Read(ctx)
+				if err != nil || preferred.MIME != "image/png" {
+					t.Fatalf("could not read preferred source image: MIME %q, error %v", preferred.MIME, err)
+				}
 				terminal.SendBytes([]byte{0x16})
-				waitClipboardScreen(t, ctx, terminal, fmt.Sprintf("IMAGE:%x %s", sha256.Sum256(img.Data), mime))
+				waitClipboardScreen(t, ctx, terminal, fmt.Sprintf("IMAGE:%x image/png", sha256.Sum256(preferred.Data)))
 			}
 			if path == "attach" {
 				img := clipboardPTYImage(t, "image/png")
@@ -278,10 +292,28 @@ func TestClipboardLocalHeadlessTransport(t *testing.T) {
 }
 
 func TestClipboardSDKHost(t *testing.T) {
+	for _, path := range []string{"standalone", "nested"} {
+		t.Run(path, func(t *testing.T) { testClipboardSDKHost(t, path == "nested") })
+	}
+}
+
+func testClipboardSDKHost(t *testing.T, nested bool) {
+	t.Helper()
 	t.Setenv("DISPLAY", "")
 	t.Setenv("XAUTHORITY", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	if nested {
+		parent, err := clipboard.NewEndpoint(ctx, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer parent.Close()
+		for _, entry := range parent.Env(nil) {
+			key, value, _ := strings.Cut(entry, "=")
+			t.Setenv(key, value)
+		}
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -389,7 +421,8 @@ func TestClipboardSoftlineChat(t *testing.T) {
 	host := h.StartHost(ptytest.HostOptions{SessionID: "softline", Shell: shell, Cols: 140, Rows: 35})
 	defer host.Close()
 	waitClipboardRegistration(t, ctx, recorder, "softline")
-	client := h.StartAttach(ptytest.AttachOptions{SessionID: "softline", Cols: 140, Rows: 35, ClipboardReader: clipboard.NewX11(source.Display, source.Authority)})
+	reader := clipboard.NewX11(source.Display, source.Authority)
+	client := h.StartAttach(ptytest.AttachOptions{SessionID: "softline", Cols: 140, Rows: 35, ClipboardReader: reader})
 	defer client.Close()
 	waitClipboardScreen(t, ctx, client, "streaming demo")
 	for _, mime := range []string{"image/png", "image/jpeg"} {
@@ -397,19 +430,22 @@ func TestClipboardSoftlineChat(t *testing.T) {
 		if err := source.Set(ctx, img); err != nil {
 			t.Fatal(err)
 		}
+		preferred, err := reader.Read(ctx)
+		if err != nil || preferred.MIME != "image/png" {
+			t.Fatalf("could not read preferred source image: MIME %q, error %v", preferred.MIME, err)
+		}
 		client.SendBytes([]byte{0x16})
-		ext := ".png"
-		if mime == "image/jpeg" {
-			ext = ".jpeg"
-		}
-		waitClipboardScreen(t, ctx, client, ext)
-		files, err := filepath.Glob(filepath.Join(cache, "softline", "*"+ext))
-		if err != nil || len(files) != 1 {
-			t.Fatalf("Softline did not create image: %v %v", files, err)
-		}
-		data, err := os.ReadFile(files[0])
-		if err != nil || !bytes.Equal(data, img.Data) {
-			t.Fatal("Softline saved different image bytes", err)
+		if err := client.WaitForScreen(ctx, func(screen ptytest.Screen) bool {
+			files, _ := filepath.Glob(filepath.Join(cache, "softline", "*.png"))
+			for _, file := range files {
+				data, err := os.ReadFile(file)
+				if err == nil && bytes.Equal(data, preferred.Data) && screen.Contains(".png") {
+					return true
+				}
+			}
+			return false
+		}); err != nil {
+			t.Fatalf("Softline did not cache the selected %s image: %v", mime, err)
 		}
 	}
 }

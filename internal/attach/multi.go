@@ -103,7 +103,6 @@ type MultiClient struct {
 	fatalErr      error
 	backoffPolicy backoff.Policy
 	cancel        context.CancelFunc
-	stdinCloser   io.Closer
 }
 
 var errNoSessions = errors.New("no sessions available")
@@ -200,6 +199,8 @@ func sessionByID(sessions []SessionInfo, id string) (SessionInfo, bool) {
 
 // Run starts the multi-session attach client.
 func (m *MultiClient) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	window := terminal.NewWindowRestore(m.Restore)
 	if m.Logger == nil {
 		m.Logger = logging.Default()
@@ -260,7 +261,7 @@ func (m *MultiClient) Run(ctx context.Context) error {
 	}})
 	stdin := m.stdinReader()
 	stdout := m.stdoutWriter()
-	renderStdout := terminal.NewLockedWriter(stdout, nil)
+	renderStdout := terminal.NewLockedWriter(ctx, stdout, nil)
 	termSize := m.TermSize
 	if termSize == nil {
 		termSize = func() (int, int) {
@@ -272,25 +273,18 @@ func (m *MultiClient) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ownsStdin := m.Stdin != nil
 	defer restoreCursor(m.Clock, stdout)
-	if enterAltScreen(m.Clock, stdout) {
+	if enterAltScreen(ctx, m.Clock, stdout) {
 		defer exitAltScreen(m.Clock, stdout)
 	}
-	mouseMode := newTerminalMouseMode(m.Clock, stdout)
+	mouseMode := newTerminalMouseMode(ctx, m.Clock, stdout)
 	defer mouseMode.Set(false)
 
-	if closer, ok := stdin.(io.Closer); ok {
-		m.stdinCloser = closer
-		if ownsStdin {
-			defer func() {
-				_ = m.stdinCloser.Close()
-			}()
-		}
+	if closer, ok := m.Stdin.(io.Closer); ok {
+		// Keep the descriptor open until the later raw-mode defer restores it.
+		defer closer.Close()
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	m.cancel = cancel
 	m.backoffPolicy = m.BackoffPolicy
 	if m.backoffPolicy.Base == 0 {
@@ -1559,11 +1553,18 @@ func (m *MultiClient) Run(ctx context.Context) error {
 				}
 				return nil
 			}
+			allowResize := sessionAllowsResize(*nextSession)
 			mu.Unlock()
 			resizePopup(nextID)
 			setTabs()
 			if changedActive {
 				_ = view.client.applyGeometry(ctx)
+				// A connected tab has no new hello/readiness event to propagate
+				// the current window size after restore is toggled off.
+				if allowResize && (view.client.geometry == nil || view.client.geometry.restoreSeed != nil) {
+					cols, rows := view.client.terminalSize()
+					_ = view.client.SendResize(ctx, cols, rows)
+				}
 				ui.ApplyAction(mvu.TabWakeAction{Duration: 0})
 				if view.client != nil {
 					view.client.ForceTabsVisibleOnce()
@@ -2039,7 +2040,11 @@ func (m *MultiClient) Run(ctx context.Context) error {
 			}
 			data := make([]byte, n)
 			copy(data, buf[:n])
-			readCh <- data
+			select {
+			case readCh <- data:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 	var rename control.RenamePrompt
@@ -3015,9 +3020,6 @@ func (m *MultiClient) setFatal(err error) {
 	m.fatalErr = err
 	if m.cancel != nil {
 		m.cancel()
-	}
-	if m.stdinCloser != nil {
-		_ = m.stdinCloser.Close()
 	}
 }
 

@@ -5,8 +5,9 @@
 Lingon is a secure, multi-client terminal relay with a CLI, Web UI, and Android app.
 It supports these roles and clients:
 
-- **Interactive host (default CLI)**: runs a real terminal session and streams it to the relay.
-- **Attach**: connects to a session (TUI or programmatic SDK) to view/control it.
+- **Interactive host (default CLI)**: runs a terminal session and optionally publishes it to the relay.
+- **Headless host (`lingonx`)**: runs a detached terminal accessible by local socket and, when online, through the relay.
+- **Attach**: opens a terminal UI to view or control a session.
 - **Serve**: runs the relay server (HTTPS + WSS + Web UI).
 - **Web UI**: browser-based client served by the relay.
 - **Android**: native client for Android 8.0 (API 26) and newer.
@@ -142,7 +143,7 @@ lingon logout -e https://localhost:12843/v1
 
 ### Endpoint selection
 
-When `-e/--endpoint` is omitted, Lingon resolves the endpoint in this order:
+Lingon resolves the endpoint in this order:
 
 1. `--endpoint`
 2. explicitly configured `client.endpoint` (config file or `LINGON_CLIENT_ENDPOINT`)
@@ -192,41 +193,60 @@ Lingon uses prefix keystroke `Ctrl+l` as *command introducer*. Press `Ctrl+l h`
 lingon attach -e https://localhost:12843/v1 my-session
 ```
 
+### Paste an image into an attached terminal
+
 With an X11 image in `CLIPBOARD`, press **Ctrl+V** inside an attach terminal or
-a remote tab in the host UI to transfer it to the target application. Local
-interactive host tabs forward Ctrl+V unchanged: the app already shares the
-host's clipboard. Image transfer also works inside tmux and with local
-`attach -x`. The originating Lingon process needs access to
-`DISPLAY` and its Xauthority cookie; use a key binding that sends the actual
-Ctrl+V byte, rather than the terminal emulator's text-paste shortcut.
-XQuartz socket-path displays are supported directly on macOS.
+a remote tab in the host UI. Use a key binding that sends the actual Ctrl+V byte
+(`0x16`). Your terminal emulator's text-paste shortcut may send clipboard text
+instead. Image transfer works inside tmux and with local `attach -x`. The
+originating Lingon process needs its desktop's `DISPLAY` and Xauthority
+credentials. XQuartz socket-path displays are supported directly on macOS.
+Local interactive host tabs pass Ctrl+V through to the application, which can
+read the clipboard directly.
 
-PNG is preferred, with JPEG as the fallback. Original encoded bytes are
-preserved, up to 32 MiB per image. The entire image is validated before delivery;
-decoded images are limited to 33,554,432 pixels and 32,768 pixels per side to
-bound decoder allocation. The target clipboard is populated before
-Ctrl+V reaches the application. Softline's chat prompt can then read the image
-normally and insert its own cached image path. Codex reads PNG from X11, so a
-JPEG-only source must be converted to PNG before copying for Codex. When the
-source clipboard has no image, Ctrl+V passes through unchanged; bracketed text
-paste is unchanged.
+For an ordinary relay connection to `lingonx`, attach reads the image from the
+desktop clipboard and sends the encoded image through the relay. On the remote
+machine, `lingonx` publishes it to the session's private X11 clipboard.
+The two clients handle clipboard access with the relay carrying the image bytes.
 
-Targets with an existing `DISPLAY` use that X11 clipboard. On a headless target,
-Lingon gives each session a private, authenticated, loopback X11 clipboard
-endpoint and supplies its `DISPLAY`/`XAUTHORITY` to the shell. This endpoint
-supports clipboard reads, not graphical X applications. Its socket and cookie
-are removed when the session ends. Clipboard access uses native Go, without
-CGO, libX11, `xclip`, or a target-side X server.
+When reading an X11 clipboard, Lingon prefers PNG and falls back to JPEG.
+Uploads preserve the selected format and original encoded bytes, up to 32 MiB
+per image. Lingon validates the entire image before delivery. It limits decoded
+images to 33,554,432 pixels and 32,768 pixels per side to
+bound decoder allocation. Lingon sends Ctrl+V to the target application after
+successful clipboard publication. If the application uses another paste
+shortcut, you can press it afterward to read the published image, provided
+Ctrl+V is harmless in that application. When the host publishes a JPEG,
+it also offers a PNG representation for readers such as Codex, provided the
+PNG fits within 32 MiB. The host serves the original JPEG to JPEG readers.
+When the source clipboard has no image, Ctrl+V passes through normally.
+Bracketed text paste follows the usual input path.
+
+Interactive hosts use an inherited external `DISPLAY` when one is set. With
+no external display, they use a private clipboard. Detached headless sessions
+default to a private, authenticated, loopback X11 clipboard. Lingon
+supplies its `DISPLAY` and `XAUTHORITY` to the shell and releases the clipboard
+when the session ends. The private endpoint serves clipboard reads. Full X11
+applications need an external X server. Clipboard access uses native Go.
+Restart an existing detached session to pick up the private clipboard default
+after upgrading.
+
+Use `lingonx --external-clipboard` or `lingon -x --external-clipboard` to opt a
+new session into an inherited external X11 display. That display must stay
+reachable for clipboard access. The opt-in applies to the session being
+started. A new session opened from it defaults to its own private clipboard.
 
 On an existing X server, Lingon serves up to eight concurrent large-image reads.
 A read that makes no progress for 30 seconds is discarded; the selection remains
 available to other readers.
 
-Images travel in bounded internal protocol chunks with upload flow control,
-the same control authorization as keyboard input, and no terminal replay
-storage. The source and target each buffer a bounded image. Android image
-upload UI is planned separately; this transfer operation provides its host-side
-foundation.
+Image uploads require keyboard input permissions. Images travel in bounded
+protocol chunks with upload flow control and are excluded from terminal replay.
+The source and target each buffer a bounded image. In the Android app,
+enter FN mode and tap **IMG** (the **-** quick key) to select a PNG or JPEG with
+the system photo picker. It uses the same remote clipboard and Ctrl+V route,
+with the same image limits, without requiring a local X server. See
+[Android keyboard controls](android/README.md#terminal-keyboard-and-selection).
 
 ### 7) Open the Web UI
 
@@ -246,10 +266,6 @@ Lingon CLI host/attach rendering follows a single MVU pipeline:
 - **Update**: typed actions via `Runtime.ApplyAction(...)`.
 - **View**: full-framebuffer composition + delta emission from composed snapshots.
 - **Effects**: overlay/tab timers scheduled through `mvu.EffectScheduler`.
-
-This replaced the previous hybrid/non-framebuffer compositor implementation.
-`internal/compositor` has been removed; new TUI behavior should integrate
-through `internal/mvu`.
 
 ### Interactive host (default command)
 
@@ -283,25 +299,33 @@ Interactive host options (selection):
 
 ### Headless local PTY host
 
-Run a detached local PTY host (no local interactive host TUI), accessible through
-local unix-socket attach/send/sessions commands:
+Run a detached PTY host. For a relay-published terminal, log in on the host with
+the account that will attach, then start the session on that machine:
 
 ```bash
-lingon -x -s local-shell
+lingonx -e https://relay.example.com/v1 -s build-shell
 ```
 
-You can also invoke the same mode by binary name:
+From your desktop, log in to the same relay and connect with
+`lingon attach -e https://relay.example.com/v1 build-shell`. See
+[image paste](#paste-an-image-into-an-attached-terminal) for the clipboard path.
+
+For a local-only session, start it offline and connect through its Unix socket:
 
 ```bash
-lingonx -s local-shell
+lingon -x --offline -s local-shell
+lingon attach -x local-shell
 ```
 
-(`lingonx` includes symlink invocations where `argv[0]` basename is `lingonx`.)
+`lingonx` is equivalent to `lingon -x`, including when invoked through a symlink
+named `lingonx`. Use `lingonx attach` or `lingon attach -x` on the host for local
+access.
 
 Headless local mode notes:
 
 - `-x, --headless` switches root/attach/send/sessions to local headless mode.
 - `-g, --geometry COLSxROWS` sets the headless PTY size; `0` dimensions use built-in defaults because detached headless sessions have no foreground terminal to auto-detect.
+- `--external-clipboard` opts the new session into the inherited external X11 clipboard.
 - Metadata and sockets are stored under `<config-dir>/headless/`.
 - `lingon attach -x` works even when relay publishing is offline/disconnected.
 - In `attach -x`, `Ctrl+l o` is local-host control and is allowed.
@@ -329,6 +353,23 @@ use `--endpoint`, configured `client.endpoint`, or the built-in default.
 When switching local headless tabs, a session awaiting its first snapshot keeps
 the displayed contents under a loading banner. Its first snapshot replaces the
 contents; tab switching does not clear the screen.
+
+#### Send input from a script
+
+```bash
+lingon send build-shell -- 'pwd; {W250ms}ls'
+lingon send -x --no-newline local-shell -- '{C-C}'
+```
+
+`send` joins arguments after `--` with spaces and splits commands at semicolons.
+Quote the semicolon so your local shell passes it through to Lingon. Lingon
+appends a newline to each nonempty command unless you pass `--no-newline`.
+Supported key tokens include `{C-A}` through `{C-Z}`, `{ESC}`, `{ENTER}`,
+`{TAB}`, `{BS}`, `{DEL}`, `{UP}`, `{DOWN}`, `{LEFT}` and `{RIGHT}`.
+Use `{W<duration>}` to pause before sending the next input.
+`send` sends terminal input only. It does not return shell output or an exit
+status, and a Ctrl+V sent this way reads whatever clipboard the target already
+has.
 
 #### Browse live scrollback
 
@@ -505,11 +546,15 @@ Escape or Ctrl+C cancels. Ctrl+U clears the field; Ctrl+W deletes the last path
 component. Paths can contain spaces and may be absolute, relative to the current
 launch directory, or start with `~/` for the owner's home directory.
 
-Type a directory prefix to see a gray completion. Tab completes it and cycles
-through matching directories at that level; Shift+Tab cycles backwards. Type
-more after the completed trailing slash to descend another level. Files are
-excluded, symlinks to directories are included, and completion never scans a
-subtree. Missing or inaccessible paths leave the prompt open with an error.
+The first matching directory appears as a gray completion, including immediately
+after opening the prompt. Tab accepts it and further Tabs cycle through matching
+siblings with wraparound; Shift+Tab cycles backwards. Ctrl+F or Right Arrow
+accepts the directory and immediately previews its first child. Left Arrow is
+also accepted. Repeat to walk down one level at a time, or type a child prefix.
+Backspace and Ctrl+W restore cached parent candidates. Enter saves only the
+entered path; accept a gray suggestion with Tab, Ctrl+F, or an arrow first.
+Files are excluded, symlinks to directories are included, and completion never
+scans a subtree. Missing or inaccessible paths leave the prompt open with an error.
 
 This is a per-session runtime setting: it survives client reconnects, affects
 future `Ctrl+l c` sessions, new `Ctrl+l j` popups, and application respawns.
@@ -577,11 +622,11 @@ lingon wall hello from ops
 lingon wall --quiet hello from automation
 ```
 
-Wall messages are delivered through the relay to connected clients. CLI host and
-attach clients show wall messages in the TUI. Local interactive host and attach
-clients can also emit best-effort desktop notifications for inactivity walls;
-disable that per command with `--disable-desktop-notifications` or in config
-with `terminal.disable_desktop_notifications: true`.
+The relay delivers wall messages to connected clients and keeps a bounded
+backlog for the account. CLI host and attach clients show wall messages in the
+TUI and can also emit desktop notifications for inactivity walls. Disable those
+per command with `--disable-desktop-notifications` or set
+`terminal.disable_desktop_notifications: true` in the config.
 
 `Ctrl+l w` cycles wall inactivity levels for the active session. Configure the
 cycle with `--wall-inactive-after` or `terminal.wall_inactive_after`; the
@@ -730,9 +775,10 @@ lingon tls export -o ./lingon-ca.pem
 
 Import the CA into your OS/browser trust store for the Web UI. For Android,
 import the PEM through the app's certificate-management menu for the relay
-endpoint. CLI clients on the bootstrap machine use the CA in their configured
-TLS directory; clients on other machines need that CA too, or an OS-trusted
-server certificate. The CLI's `--insecure` flag does not apply to the Android app
+endpoint. CLI clients load `ca.pem` from their configured TLS directory. On other
+machines, install the exported certificate there as `ca.pem`, or trust it
+through the OS. A server certificate already trusted by the client OS needs
+no extra CA file. The CLI's `--insecure` flag does not apply to the Android app
 or browser.
 
 ### Insecure mode (not recommended)
@@ -769,10 +815,10 @@ config values; use absolute paths or relative paths instead.
 
 - `lingon bootstrap` - create config + TLS assets
 - `lingon serve` - run relay server
-- `lingon login` - authenticate and cache tokens
+- `lingon login` / `lingon logout` - save or revoke credentials for a relay
 - `lingon` - start an interactive host session (default command)
 - `lingon -x` / `lingonx` - start a detached local headless PTY host session
-- `lingon attach` - attach to a session
+- `lingon attach` / `lingon a` - attach to a session
 - `lingon attach -x` - attach to a local headless PTY session
 - `lingon send` - send input to a session
 - `lingon send -x` - send input to a local headless PTY session
@@ -781,7 +827,8 @@ config values; use absolute paths or relative paths instead.
 - `lingon sessions` - list sessions
 - `lingon sessions -x` - list local headless PTY sessions
 - `lingon detach <session-id>` - force-stop a local headless PTY session
-- `lingon share` - create/revoke share tokens
+- `lingon share` - create, list and revoke share tokens
+- `lingon themes` - list terminal UI themes
 - `lingon tls` - manage TLS assets
 - `lingon completion` - generate shell completion scripts
 - `lingon version` - print version/build metadata
@@ -793,7 +840,7 @@ Run `lingon <command> --help` for details.
 Top-level `Makefile` targets:
 
 - `make build` - build `bin/lingon`
-- `make test` - run unit tests
+- `make test` - run the uncached Go suite with coverage, including the default PTY tests
 - `make test-webui` - run Web UI integration tests
 - `make test-android` - run the Android end-to-end class (other instrumentation classes require explicit selection)
 - `make lint` - go vet + golint + golangci-lint
@@ -806,16 +853,20 @@ See [RELEASE.md](RELEASE.md) for the platform matrix, immutable release contract
 verification gates, artifact layout and Podman Kube development workflow.
 
 Agent-driven checks must run through `bash scripts/verify-contained.sh` or a
-target that invokes it. For example, `bash scripts/verify-contained.sh make build`
-contains compilation as well as its hygiene check. Run checks serially within
-the shared 4 CPU / 4 GiB RAM limit with zero swap. Use `make golangci-lint` for
+target that invokes it. Use `bash scripts/verify-contained.sh make build` for a
+contained build. Run checks serially within the shared 4 CPU / 4 GiB RAM limit
+with zero swap. Use `make golangci-lint` for
 the repository-pinned linter. `make prerelease` is the full release rehearsal;
 focused development checks do not establish release proof.
 
 ## SDK
 
-The SDK lives in the `lingon` Go package and mirrors CLI functionality.
-See `doc.go` for examples.
+Import `pkt.systems/lingon` to embed the relay or a client. `Serve` runs the
+relay, `Interactive` and `Attach` use the caller's terminal, and `Host` publishes
+a shell on its own PTY. Use `SendInput` to send scripted keystrokes without a
+terminal UI. The SDK also exposes relay operations for authentication, session
+listing, sharing, users and wall messages. See the [package documentation](doc.go)
+for configuration, credential handling and examples.
 
 > ### Trivia
 >

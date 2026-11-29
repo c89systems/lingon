@@ -60,6 +60,10 @@ if [[ "${boot_ready}" != 1 ]]; then
   exit 1
 fi
 
+if [[ "${1:-}" == "--wait-only" ]]; then
+  exit 0
+fi
+
 qemu_prop="$(adb_cmd shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r')"
 if [[ "${qemu_prop}" == "1" ]]; then
   adb_cmd reverse "tcp:${ADB_REVERSE_PORT}" "tcp:${ADB_REVERSE_PORT}" >/dev/null 2>&1 || true

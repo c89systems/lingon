@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"pkt.systems/lingon/internal/clock"
+	"pkt.systems/lingon/internal/protocolpb"
 	"pkt.systems/lingon/internal/ptytest"
 )
 
@@ -56,6 +57,14 @@ func TestSessionSearchHostAndAttachPTY(t *testing.T) {
 			waitSearchScreen(t, host, func(s ptytest.Screen) bool { return s.Contains("alpine") && !s.Contains("Rename session") })
 			terminal := host
 			if mode == "attach" {
+				h.WaitForRelaySessions(func(sessions []*protocolpb.SessionInfo) bool {
+					var alpha, alpine bool
+					for _, session := range sessions {
+						alpha = alpha || session.GetId() == "search-a"
+						alpine = alpine || session.GetName() == "alpine"
+					}
+					return alpha && alpine
+				})
 				terminal = h.StartMultiAttach(ptytest.MultiAttachOptions{SessionID: "search-a", Cols: 80, Rows: 16})
 				t.Cleanup(terminal.Cancel)
 				waitSearchScreen(t, terminal, func(s ptytest.Screen) bool { return s.Contains("READY>") })

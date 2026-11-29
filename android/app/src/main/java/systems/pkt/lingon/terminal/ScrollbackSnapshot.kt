@@ -33,11 +33,15 @@ fun buildScrollbackSnapshot(
     val modes = IntArray(size)
     val fg = IntArray(size)
     val bg = IntArray(size)
-    val graphemes = if (live.graphemes != null) Array(size) { "" } else null
+    var graphemes: Array<String>? = null
     val hyperlinks = if (live.hyperlinks != null || scrollback.any { it.hyperlinksCount > 0 }) {
         Array(size) { "" }
     } else null
-    var hasGraphemes = false
+    fun copyGrapheme(index: Int, text: String) {
+        if (text.isEmpty()) return
+        val cells = graphemes ?: Array(size) { "" }.also { graphemes = it }
+        cells[index] = text
+    }
 
     fun fillFromRow(dstRow: Int, row: ScrollbackRow) {
         val base = dstRow * cols
@@ -53,12 +57,7 @@ fun buildScrollbackSnapshot(
             if (x < rowModes.size) modes[idx] = rowModes[x]
             if (x < rowFg.size) fg[idx] = rowFg[x]
             if (x < rowBg.size) bg[idx] = rowBg[x]
-            if (graphemes != null && x < rowGraphemes.size) {
-                graphemes[idx] = rowGraphemes[x]
-                if (rowGraphemes[x].isNotEmpty()) {
-                    hasGraphemes = true
-                }
-            }
+            if (x < rowGraphemes.size) copyGrapheme(idx, rowGraphemes[x])
         }
     }
 
@@ -82,16 +81,9 @@ fun buildScrollbackSnapshot(
             if (src < live.modes.size) modes[dst] = live.modes[src]
             if (src < live.fg.size) fg[dst] = live.fg[src]
             if (src < live.bg.size) bg[dst] = live.bg[src]
-            if (graphemes != null && live.graphemes != null && src < live.graphemes.size) {
-                graphemes[dst] = live.graphemes[src]
-                if (live.graphemes[src].isNotEmpty()) {
-                    hasGraphemes = true
-                }
-            }
+            live.graphemes?.getOrNull(src)?.let { copyGrapheme(dst, it) }
         }
     }
-
-    val finalGraphemes = if (hasGraphemes) graphemes else null
 
     return TerminalSnapshot(
         cols = cols,
@@ -100,7 +92,7 @@ fun buildScrollbackSnapshot(
         modes = modes,
         fg = fg,
         bg = bg,
-        graphemes = finalGraphemes,
+        graphemes = graphemes,
         hyperlinks = hyperlinks,
         cursorX = 0,
         cursorY = 0,

@@ -40,7 +40,7 @@ func TestTermiosConcurrentCloseUsesOwnedDescriptor(t *testing.T) {
 				_, _ = getVEOF(slave)
 				_ = setVEOF(slave, 4)
 				_ = filterRemoteInput(slave, []byte{4, 'a'})
-				if restore, err := disableTTYEcho(slave); err == nil && restore != nil {
+				if restore, _, err := disableTTYEcho(slave); err == nil && restore != nil {
 					restore()
 				}
 			}

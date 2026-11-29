@@ -45,6 +45,7 @@ type DirectoryPrompt struct {
 	cacheReady                   bool
 	prefix, level, match         string
 	candidates                   []SearchSession
+	listings                     map[string][]SearchSession
 	hint                         string
 }
 
@@ -59,6 +60,7 @@ func (p *DirectoryPrompt) Begin(ctx context.Context, options DirectoryPromptOpti
 	p.options = options
 	p.initialized, p.loading, p.saving = false, false, false
 	p.candidates = nil
+	p.listings = make(map[string][]SearchSession)
 	p.cacheReady = false
 	p.prefix, p.level, p.match = "", "", ""
 	p.hint = ""
@@ -110,7 +112,7 @@ func (p *DirectoryPrompt) viewLocked() DirectoryView {
 	if !p.search.completed {
 		text := string(p.search.editor.text)
 		for _, candidate := range p.candidates {
-			if candidate.Name == text+"/" {
+			if text == "" || candidate.Name == text+"/" {
 				p.search.selected = candidate.ID
 				break
 			}
@@ -118,14 +120,33 @@ func (p *DirectoryPrompt) viewLocked() DirectoryView {
 	}
 	p.search.mu.Unlock()
 	view := p.search.View(p.sourcesLocked())
-	ghost := view.Ghost
-	// An untouched full directory must not implicitly select one of its children.
-	p.search.mu.Lock()
-	if strings.HasSuffix(string(p.search.editor.text), "/") && !p.search.completed {
-		ghost = ""
+	return DirectoryView{Active: view.Active, Text: view.Text, Ghost: view.Ghost, Hint: printableName(p.hint)}
+}
+
+// loadLocked restores a previously visited level, or reads only the new level.
+func (p *DirectoryPrompt) loadLocked(path string) {
+	var cached []SearchSession
+	var cachedPrefix string
+	found := false
+	for prefix, candidates := range p.listings {
+		if directoryParent(prefix) != directoryParent(path) || !strings.HasPrefix(path, prefix) || (prefix == "" && path != "") {
+			continue
+		}
+		if !found || len(prefix) < len(cachedPrefix) {
+			cached, cachedPrefix, found = candidates, prefix, true
+		}
 	}
-	p.search.mu.Unlock()
-	return DirectoryView{Active: view.Active, Text: view.Text, Ghost: ghost, Hint: printableName(p.hint)}
+	if found {
+		if p.requestCancel != nil {
+			p.requestCancel()
+		}
+		p.generation++
+		p.loading, p.saving, p.initialized, p.cacheReady = false, false, true, true
+		p.prefix, p.level = cachedPrefix, directoryParent(path)
+		p.candidates, p.hint = cached, ""
+		return
+	}
+	p.requestLocked(path, false, false)
 }
 
 func (p *DirectoryPrompt) notify() {
@@ -219,6 +240,7 @@ func (p *DirectoryPrompt) requestLocked(path string, initial, saving bool) {
 			for _, directory := range result.Directories {
 				p.candidates = append(p.candidates, SearchSession{ID: directory, Name: directory})
 			}
+			p.listings[p.prefix] = p.candidates
 		}
 		p.mu.Unlock()
 		p.notify()
@@ -226,7 +248,8 @@ func (p *DirectoryPrompt) requestLocked(path string, initial, saving bool) {
 }
 
 // Feed edits locally. Escape cancels; Ctrl+U clears; Ctrl+W removes a path
-// component. Tab cycles one level, Shift+Tab reverses, and Enter saves on the owner.
+// component. Tab cycles one level and Shift+Tab reverses. Ctrl+F or an arrow
+// accepts a directory and previews its children. Enter saves the entered path.
 func (p *DirectoryPrompt) Feed(b byte) bool {
 	p.mu.Lock()
 	if !p.search.HandlesInput() {
@@ -242,16 +265,25 @@ func (p *DirectoryPrompt) Feed(b byte) bool {
 		p.mu.Unlock()
 		return result.Consumed
 	}
+	// Application-cursor mode uses SS3 rather than CSI for the same arrows.
+	if escape == 1 && b == 'O' {
+		p.search.mu.Lock()
+		p.search.escapePrefix = 2
+		p.search.mu.Unlock()
+		p.mu.Unlock()
+		return true
+	}
 	reverse := escape == 2 && b == 'Z'
-	if reverse {
+	confirm := (escape == 0 && b == 0x06) || (escape == 2 && (b == 'C' || b == 'D'))
+	if reverse || (confirm && escape != 0) {
 		p.search.mu.Lock()
 		p.search.escapeTimer.Stop()
-		if !p.search.completed && strings.HasSuffix(string(p.search.editor.text), "/") {
+		if reverse && !p.search.completed && strings.HasSuffix(string(p.search.editor.text), "/") {
 			p.search.completed = true
 		}
 		p.search.mu.Unlock()
 	}
-	if b != 0x1b && b != 0x03 && ((escape == 0 && !p.initialized) || (p.loading && (b == '\t' || b == '\r' || b == '\n' || reverse))) {
+	if b != 0x1b && b != 0x03 && ((escape == 0 && !p.initialized) || (p.loading && (b == '\t' || b == '\r' || b == '\n' || reverse || confirm))) {
 		ready, ctx := p.ready, p.requestCtx
 		p.mu.Unlock()
 		select {
@@ -262,17 +294,16 @@ func (p *DirectoryPrompt) Feed(b byte) bool {
 		}
 	}
 	if escape == 0 && (b == '\r' || b == '\n') {
-		view := p.viewLocked()
 		p.search.mu.Lock()
 		raw := string(p.search.editor.text)
 		p.search.mu.Unlock()
-		if err := sessionmanage.ValidatePath(raw + view.Ghost); err != nil {
+		if err := sessionmanage.ValidatePath(raw); err != nil {
 			p.hint = err.Error()
 			p.mu.Unlock()
 			p.notify()
 			return true
 		}
-		p.requestLocked(raw+view.Ghost, false, true)
+		p.requestLocked(raw, false, true)
 		ready, ctx := p.ready, p.requestCtx
 		p.mu.Unlock()
 		p.notify()
@@ -280,6 +311,25 @@ func (p *DirectoryPrompt) Feed(b byte) bool {
 		case <-ready:
 		case <-ctx.Done():
 		}
+		return true
+	}
+	if confirm {
+		view := p.viewLocked()
+		p.search.mu.Lock()
+		if escape != 0 {
+			p.search.stopEscape()
+		}
+		path := string(p.search.editor.text) + view.Ghost
+		if path != "" && !strings.HasSuffix(path, "/") {
+			path += "/"
+		}
+		p.search.editor.text = []byte(path)
+		p.search.selected, p.search.completed = "", false
+		p.search.mu.Unlock()
+		p.match = path
+		p.loadLocked(path)
+		p.mu.Unlock()
+		p.notify()
 		return true
 	}
 	if escape == 0 && (b == 0x15 || b == 0x17) {
@@ -312,7 +362,7 @@ func (p *DirectoryPrompt) Feed(b byte) bool {
 			// prefix at that same level, including while the read is in flight.
 			reusable := (p.loading || p.cacheReady) && directoryParent(text) == p.level && strings.HasPrefix(text, p.prefix) && (p.prefix != "" || text == "")
 			if !reusable {
-				p.requestLocked(text, false, false)
+				p.loadLocked(text)
 			} else if !p.loading {
 				p.hint = ""
 			}

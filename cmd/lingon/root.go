@@ -59,6 +59,7 @@ func NewRootCommand(loader *lingon.Loader) *cobra.Command {
 	var respawn bool
 	var restore bool
 	var offline bool
+	var externalClipboard bool
 	var disableDesktopNotifications bool
 	var hostnameOnly bool
 	var themeName string
@@ -113,6 +114,9 @@ func NewRootCommand(loader *lingon.Loader) *cobra.Command {
 					return err
 				}
 				return runHeadlessForeground(cmd, loader, cfgDir, cfg)
+			}
+			if externalClipboard {
+				return fmt.Errorf("--external-clipboard requires headless mode")
 			}
 
 			cfg, err := loader.Load()
@@ -275,6 +279,7 @@ func NewRootCommand(loader *lingon.Loader) *cobra.Command {
 	flags.BoolVarP(&restore, "restore", "r", false, "restore the terminal window to each selected session size")
 	flags.BoolVarP(&respawn, "respawn", "R", lingon.DefaultTerminalRespawn, "respawn shell on exit (host sessions only)")
 	flags.BoolVarP(&offline, "offline", "o", false, "start host sessions offline (no relay publish/connect until Ctrl+L o)")
+	flags.BoolVar(&externalClipboard, "external-clipboard", false, "use the external X11 DISPLAY for this headless session (default: private X11 clipboard)")
 	flags.BoolVar(&hostnameOnly, "hostname-only", lingon.DefaultTerminalHostnameOnly, "show only hostname in reconnect banners")
 	flags.BoolVar(&disableDesktopNotifications, "disable-desktop-notifications", lingon.DefaultTerminalDisableDesktopNotifications, "disable best-effort desktop notifications for inactivity walls")
 	flags.StringVar(&themeName, "theme", lingon.DefaultTerminalTheme, "theme for TUI chrome (use `lingon themes` to list)")

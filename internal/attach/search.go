@@ -22,7 +22,7 @@ func (c *Client) renderSearch(state mvu.SearchState) {
 	if snap == nil {
 		snap = c.snapshotOrBlank()
 	}
-	c.renderSnapshotLocked(snap)
+	c.renderSnapshotLocked(c.windowOutputContext(), snap)
 	if !state.Visible {
 		c.searchBaseline = nil
 	}

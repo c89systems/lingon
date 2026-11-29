@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/term"
 	"pkt.systems/lingon"
 	"pkt.systems/lingon/internal/attach"
 	"pkt.systems/lingon/internal/clock"
@@ -246,6 +248,82 @@ func TestRealCLILingonXAttachLocalHeadlessRendersPrompt(t *testing.T) {
 	t.Cleanup(attach.Cancel)
 
 	waitForPromptVisible(t, attach, 8*time.Second)
+}
+
+func TestRealCLILingonXAttachRestoresTTYOnExit(t *testing.T) {
+	if _, err := os.Stat("/bin/bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		keys     string
+		exitCode int
+	}{
+		{name: "quit attach", keys: "\x0cq"},
+		{name: "detach with EOF", keys: "\x04"},
+		{name: "last shell exits", keys: "exit\r", exitCode: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			homeDir := shortHomeDir(t)
+			cfgDir := filepath.Join(homeDir, lingon.DefaultConfigDirName)
+			const sessionID = "tty-restore"
+			t.Cleanup(startHeadlessDaemon(t, headlessDaemonSpec{
+				ConfigDir: cfgDir,
+				SessionID: sessionID,
+				Shell:     fixedPromptEmitRowsBash(t),
+			}))
+
+			const cols, rows = 60, 10
+			master, slave := ptytest.OpenPTY(t, cols, rows)
+			defer master.Close()
+			defer slave.Close()
+			original, err := term.GetState(int(slave.Fd()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep the original slave for inspection after the attach process exits.
+			sess := startLingonLocalHeadlessAttachOnPTY(t, homeDir, sessionID, cols, rows, master, slave, lingonXAliasPath(t), "attach")
+			t.Cleanup(sess.Cancel)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			if err := sess.WaitForScreen(ctx, func(screen ptytest.Screen) bool {
+				return screen.Contains("PROMPT>")
+			}); err != nil {
+				t.Fatalf("waiting for attached shell: %v\n%s", err, sess.Screen().String())
+			}
+			sess.Send("printf 'ATTACH_%s\\n' READY\r")
+			if err := sess.WaitForScreen(ctx, func(screen ptytest.Screen) bool {
+				return screen.Contains("ATTACH_READY")
+			}); err != nil {
+				t.Fatalf("waiting for shell to accept input: %v\n%s", err, sess.Screen().String())
+			}
+			sess.Send(tc.keys)
+			exited, runErr := sess.WaitErr(8 * time.Second)
+			if !exited {
+				t.Fatalf("attach stayed running after %q\n%s", tc.keys, sess.Screen().String())
+			}
+			exitCode := 0
+			if runErr != nil {
+				var processErr *exec.ExitError
+				if !errors.As(runErr, &processErr) {
+					t.Fatal(runErr)
+				}
+				exitCode = processErr.ExitCode()
+			}
+			if exitCode != tc.exitCode {
+				t.Fatalf("attach exit code = %d, want %d", exitCode, tc.exitCode)
+			}
+			restored, err := term.GetState(int(slave.Fd()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(restored, original) {
+				t.Fatalf("attach left changed terminal settings\ninitial: %+v\nexited:  %+v", original, restored)
+			}
+		})
+	}
 }
 
 func TestRealCLILingonXAttachWithoutSessionIDRendersSingleLocalHeadlessPrompt(t *testing.T) {
@@ -905,6 +983,12 @@ func startLingonLocalHeadlessAttachCLI(t *testing.T, homeDir, sessionID string, 
 		rows = 24
 	}
 	master, slave := ptytest.OpenPTY(t, cols, rows)
+	defer slave.Close()
+	return startLingonLocalHeadlessAttachOnPTY(t, homeDir, sessionID, cols, rows, master, slave, bin, prefixArgs...)
+}
+
+func startLingonLocalHeadlessAttachOnPTY(t *testing.T, homeDir, sessionID string, cols, rows int, master, slave *os.File, bin string, prefixArgs ...string) *ptytest.PTYSession {
+	t.Helper()
 	resizeFD, err := syscall.Dup(int(slave.Fd()))
 	if err != nil {
 		t.Fatalf("dup lingonx attach slave pty: %v", err)
@@ -934,7 +1018,6 @@ func startLingonLocalHeadlessAttachCLI(t *testing.T, homeDir, sessionID string, 
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start local headless attach cli: %v", err)
 	}
-	_ = slave.Close()
 	go func() {
 		<-sess.Context().Done()
 		if cmd.Process != nil {

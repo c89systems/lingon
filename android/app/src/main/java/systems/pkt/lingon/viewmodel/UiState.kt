@@ -37,6 +37,8 @@ data class UiState(
     val theme: String? = null,
     val isBusy: Boolean = false,
     val sessionManagementBusy: Boolean = false,
+    val imagePickerOpen: Boolean = false,
+    val imageUploadInProgress: Boolean = false,
     val showSettings: Boolean = false,
     val showThemePicker: Boolean = false,
     val showAppLockTimeoutDialog: Boolean = false,

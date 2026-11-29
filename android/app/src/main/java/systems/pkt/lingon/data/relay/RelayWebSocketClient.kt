@@ -23,6 +23,7 @@ import systems.pkt.lingon.protocol.In
 import systems.pkt.lingon.protocol.Command
 import systems.pkt.lingon.protocol.CommandKind
 import systems.pkt.lingon.protocol.Resize
+import systems.pkt.lingon.protocol.Clipboard
 
 open class RelayWebSocketClient(private val httpClientProvider: HttpClientProvider) {
     data class ConnectOptions(
@@ -124,6 +125,9 @@ open class RelayWebSocketClient(private val httpClientProvider: HttpClientProvid
     open fun sendInput(webSocket: WebSocket, text: String) {
         sendInput(webSocket, text.toByteArray())
     }
+
+    open fun sendClipboard(webSocket: WebSocket, clipboard: Clipboard): Boolean =
+        webSocket.send(Frame.newBuilder().setClipboard(clipboard).build().toOkioByteString())
 
     open fun sendResize(webSocket: WebSocket, cols: Int, rows: Int) {
         val resize = Resize.newBuilder().setCols(cols).setRows(rows).build()

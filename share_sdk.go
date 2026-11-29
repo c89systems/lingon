@@ -17,7 +17,7 @@ type ShareScope string
 const (
 	// ShareScopeView grants view-only access.
 	ShareScopeView ShareScope = "view"
-	// ShareScopeControl grants control access.
+	// ShareScopeControl grants viewing and the ability to request terminal control.
 	ShareScopeControl ShareScope = "control"
 )
 
@@ -26,14 +26,17 @@ type ShareCreateOptions struct {
 	Endpoint    string
 	AccessToken string
 	SessionID   string
-	Scope       ShareScope
-	TTL         time.Duration
-	TLSDir      string
-	Insecure    bool
+	// Scope defaults to ShareScopeView.
+	Scope ShareScope
+	// TTL is the token lifetime. Zero creates a token without an expiry.
+	TTL      time.Duration
+	TLSDir   string
+	Insecure bool
 }
 
 // ShareCreateResponse is the response for share creation.
 type ShareCreateResponse struct {
+	// Token is the bare relay credential. Pass it to Attach with its Endpoint.
 	Token string `json:"token"`
 }
 
@@ -41,9 +44,10 @@ type ShareCreateResponse struct {
 type ShareRevokeOptions struct {
 	Endpoint    string
 	AccessToken string
-	Token       string
-	TLSDir      string
-	Insecure    bool
+	// Token is the share credential to revoke, in bare or endpoint-bearing form.
+	Token    string
+	TLSDir   string
+	Insecure bool
 }
 
 // ShareRevokeResponse is the response for share revocation.
@@ -57,17 +61,21 @@ type ShareTokenInfo struct {
 	SessionID string     `json:"session_id"`
 	Scope     ShareScope `json:"scope"`
 	CreatedAt time.Time  `json:"created_at"`
+	// ExpiresAt is nil for a token without an expiry.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// RevokedAt is nil until revocation.
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 }
 
 // ShareListStatus filters share tokens returned by the relay.
 type ShareListStatus string
 
-// Share list status filters.
 const (
-	ShareListStatusValid   ShareListStatus = "valid"
+	// ShareListStatusValid includes tokens that are neither expired nor revoked.
+	ShareListStatusValid ShareListStatus = "valid"
+	// ShareListStatusRevoked includes revoked tokens.
 	ShareListStatusRevoked ShareListStatus = "revoked"
+	// ShareListStatusExpired includes expired tokens.
 	ShareListStatusExpired ShareListStatus = "expired"
 )
 
@@ -75,9 +83,10 @@ const (
 type ShareListOptions struct {
 	Endpoint    string
 	AccessToken string
-	Statuses    []ShareListStatus
-	TLSDir      string
-	Insecure    bool
+	// Statuses selects the states to include. An empty list selects valid tokens.
+	Statuses []ShareListStatus
+	TLSDir   string
+	Insecure bool
 }
 
 // ShareRevokeAllOptions contains inputs for revoking all share tokens.
@@ -104,7 +113,7 @@ type shareRevokeRequest struct {
 	Token string `json:"token"`
 }
 
-// ShareList lists share tokens visible to the authenticated user.
+// ShareList lists tokens for sessions owned by the authenticated user.
 func ShareList(ctx context.Context, opts ShareListOptions) ([]ShareTokenInfo, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return nil, fmt.Errorf("endpoint is required")
@@ -154,7 +163,8 @@ func ShareList(ctx context.Context, opts ShareListOptions) ([]ShareTokenInfo, er
 	return out, nil
 }
 
-// ShareCreate requests a new share token from the relay.
+// ShareCreate issues a bearer credential for a session owned by the
+// authenticated user. Share the credential only with intended recipients.
 func ShareCreate(ctx context.Context, opts ShareCreateOptions) (ShareCreateResponse, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return ShareCreateResponse{}, fmt.Errorf("endpoint is required")
@@ -222,7 +232,8 @@ func ShareCreate(ctx context.Context, opts ShareCreateOptions) (ShareCreateRespo
 	return out, nil
 }
 
-// ShareRevokeAll revokes all share tokens for the authenticated user.
+// ShareRevokeAll revokes tokens for the authenticated user's sessions and
+// disconnects clients attached with those tokens.
 func ShareRevokeAll(ctx context.Context, opts ShareRevokeAllOptions) (ShareRevokeAllResponse, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return ShareRevokeAllResponse{}, fmt.Errorf("endpoint is required")
@@ -261,7 +272,8 @@ func ShareRevokeAll(ctx context.Context, opts ShareRevokeAllOptions) (ShareRevok
 	return out, nil
 }
 
-// ShareRevoke revokes a share token.
+// ShareRevoke revokes one of the authenticated user's share tokens and
+// disconnects clients attached with it.
 func ShareRevoke(ctx context.Context, opts ShareRevokeOptions) (ShareRevokeResponse, error) {
 	if strings.TrimSpace(opts.Endpoint) == "" {
 		return ShareRevokeResponse{}, fmt.Errorf("endpoint is required")
